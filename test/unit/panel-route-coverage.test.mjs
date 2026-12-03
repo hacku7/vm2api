@@ -140,6 +140,7 @@ const PANEL_ROUTE_SAMPLES = [
   ['POST', '/api/panel/proxies/geo'],
   ['PUT', '/api/panel/proxies/config'],
   ['POST', '/api/panel/proxies/p1/probe'],
+  ['POST', '/api/panel/proxies/p1/anthropic-probe'],
   ['POST', '/api/panel/proxies/p1/geo'],
   ['POST', '/api/panel/proxies/p1/enable'],
   ['POST', '/api/panel/proxies/p1/disable'],
@@ -181,11 +182,14 @@ test('settings save imports public routing notify helpers', () => {
   const routes = fs.readFileSync(path.join(root, 'src/lib/admin/panel-routes.mjs'), 'utf8')
   assert.match(
     routes,
-    /import\s*\{[^}]*publicNotifyConfig[^}]*publicRoutingNotify[^}]*\}\s*from\s*['"]\.\/notify\.mjs['"]/,
+    /import\s*\{[^}]*publicNotifyConfig[^}]*publicRoutingConfig[^}]*\}\s*from\s*['"]\.\/notify\.mjs['"]/,
   )
 })
 
 test('PUT proxy restarts kin-egress when connection or domain_forward changes', () => {
   const routes = fs.readFileSync(path.join(root, 'src/lib/admin/panel-routes.mjs'), 'utf8')
-  assert.match(routes, /result\.domain_forward_changed \|\| result\.connection_changed/)
+  // Both flags have to reach the same restart guard. Other change flags may sit
+  // between them -- `dns_disable_svcb_https_changed` already does -- so match the
+  // disjunction rather than pinning the two to be neighbours.
+  assert.match(routes, /result\.domain_forward_changed(?:\s*\|\|\s*result\.\w+)*\s*\|\|\s*result\.connection_changed/)
 })

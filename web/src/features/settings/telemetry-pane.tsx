@@ -7,13 +7,17 @@ import {
 } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { Vm, VmSeedSettings } from '@/types/panel-vm'
-import { ArrowRight, ChevronRight, RefreshCw } from 'lucide-react'
+import { ArrowRight, ChevronRight, RefreshCw, RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, isApiError } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { isCodexVm, slotNameLabel } from '@/lib/vm-kind'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
@@ -24,9 +28,11 @@ import {
 import {
   amountIn,
   intervalLabel,
+  isExactInUnit,
   secondsFrom,
   unitBounds,
   unitOf,
+  UPLOAD_INTERVAL_DEFAULT,
   UPLOAD_INTERVAL_PRESETS,
   type IntervalUnit,
 } from '@/features/settings/telemetry-interval'
@@ -44,6 +50,7 @@ import {
 import {
   vmQueryOptions,
   vmSeedUploadLogQueryOptions,
+  vmsListQueryOptions,
 } from '@/features/vm/queries'
 import { seedSaveState } from '@/features/vm/seed-settings'
 import { telemetrySeedFlags } from '@/features/vm/telemetry-policy'
@@ -51,12 +58,17 @@ import { telemetrySeedFlags } from '@/features/vm/telemetry-policy'
 const LIVE: Record<LiveKey, { legend: string; swatch: string; text: string }> =
   {
     live: {
-      legend: '上传中',
+      legend: '上传中 / 已验证',
       swatch: 'bg-primary',
       text: 'text-primary',
     },
     idle: {
       legend: '开 · 原生就绪',
+      swatch: 'bg-[var(--status-caution-solid)]',
+      text: 'text-[var(--status-caution)]',
+    },
+    policy: {
+      legend: 'CRAG 已开 · 待验证上传',
       swatch: 'bg-[var(--status-caution-solid)]',
       text: 'text-[var(--status-caution)]',
     },
@@ -93,61 +105,72 @@ async function writeTelemetry(id: string, enabled: boolean) {
 async function refreshAfterWrite(qc: QueryClient, ids: string[]) {
   await Promise.all([
     qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-    qc.invalidateQueries({ queryKey: ['panel', 'vms'] }),
+    qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
     ...ids.map((id) => qc.invalidateQueries({ queryKey: ['panel', 'vm', id] })),
   ])
 }
 
-const CONTRACT: { file: string; key: string; on: string; off: string }[] = [
-  {
-    file: 'settings.json · env',
-    key: 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
-    on: '"1"',
-    off: '"0"',
-  },
-  {
-    file: 'settings.json · env',
-    key: 'DISABLE_TELEMETRY',
-    on: '不写',
-    off: '"1"',
-  },
-  {
-    file: 'settings.json · env',
-    key: 'DO_NOT_TRACK',
-    on: '不写',
-    off: '"1"',
-  },
-  {
-    file: 'settings.json · env',
-    key: 'CLAUDE_CODE_USE_BEDROCK / VERTEX',
-    on: '"0"',
-    off: '"0"',
-  },
-  {
-    file: 'settings.json',
-    key: 'grove_enabled',
-    on: 'false',
-    off: 'false',
-  },
-  {
-    file: 'kin-seed.json',
-    key: 'telemetry',
-    on: 'enabled',
-    off: 'disabled',
-  },
-  {
-    file: 'kin-seed.json',
-    key: 'seed_policy.telemetry_disabled',
-    on: 'false',
-    off: 'true',
-  },
-]
+function contractRows(
+  disableNonessentialTraffic: boolean
+): { file: string; key: string; on: string; off: string }[] {
+  const nonessential = disableNonessentialTraffic ? '"1"' : '不写（unset）'
+  return [
+    {
+      file: 'settings.json · env',
+      key: 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+      on: nonessential,
+      off: nonessential,
+    },
+    {
+      file: 'settings.json · env',
+      key: 'DISABLE_TELEMETRY',
+      on: '不写',
+      off: '"1"',
+    },
+    {
+      file: 'settings.json · env',
+      key: 'CLAUDE_CODE_DISABLE_TELEMETRY（CRAG）',
+      on: '不写',
+      off: '"1"',
+    },
+    {
+      file: 'settings.json · env',
+      key: 'DO_NOT_TRACK',
+      on: '不写',
+      off: '"1"',
+    },
+    {
+      file: 'settings.json · env',
+      key: 'CLAUDE_CODE_USE_BEDROCK / VERTEX',
+      on: '"0"',
+      off: '"0"',
+    },
+    {
+      file: 'settings.json',
+      key: 'grove_enabled',
+      on: 'false',
+      off: 'false',
+    },
+    {
+      file: 'kin-seed.json',
+      key: 'telemetry',
+      on: 'enabled',
+      off: 'disabled',
+    },
+    {
+      file: 'kin-seed.json',
+      key: 'seed_policy.telemetry_disabled',
+      on: 'false',
+      off: 'true',
+    },
+  ]
+}
 
 function pipeline(interval: number): { title: string; body: string }[] {
   return [
     {
       title: '播种',
-      body: '单 VM 开关发布到当前 VM；常驻 cli-node 热读，不重启 VM、推理进程或出口服务。',
+      body: 'cli-node 热读；CRAG 必要时排空并重启内核，随后复验并恢复调度。停机槽只发布设置。',
     },
     {
       title: '身份',
@@ -172,29 +195,47 @@ function IntervalSetting({
   onChange: (seconds: number) => void
 }) {
   const [unit, setUnit] = useState<IntervalUnit>(() => unitOf(value))
+  const [prevValue, setPrevValue] = useState(value)
+  if (value !== prevValue) {
+    setPrevValue(value)
+    if (!isExactInUnit(value, unit)) {
+      setUnit(unitOf(value))
+    }
+  }
   const [min, max] = unitBounds(unit)
+  const exact = isExactInUnit(value, unit)
   const switchUnit = (next: IntervalUnit) => {
     setUnit(next)
-    const seconds = secondsFrom(amountIn(value, next), next)
-    if (seconds !== value) onChange(seconds)
+  }
+  const resetToDefault = () => {
+    setUnit(unitOf(UPLOAD_INTERVAL_DEFAULT))
+    if (value !== UPLOAD_INTERVAL_DEFAULT) onChange(UPLOAD_INTERVAL_DEFAULT)
   }
   return (
-    <div className='space-y-3 border-t border-[var(--hairline)] pt-4'>
+    <div className='space-y-3'>
       <StepperSetting
         id='telemetry-upload-interval'
         label='上传间隔'
         desc={
           <>
-            只在有待发事件时按间隔合批。全局保存后确认发布各 VM 的 kernel.json；
-            不重启进程，缺有效凭证或当前出口信息时暂停上传。
+            仅适用
+            cli-node：有待发事件时才合批，缺有效凭证或当前出口信息时暂停上传。默认{' '}
+            {intervalLabel(UPLOAD_INTERVAL_DEFAULT)}。
           </>
         }
         value={amountIn(value, unit)}
         min={min}
         max={max}
         unit={unit === 'hour' ? '小时' : '分钟'}
+        fallback={unit === 'min' ? UPLOAD_INTERVAL_DEFAULT / 60 : undefined}
         onChange={(amount) => onChange(secondsFrom(amount, unit))}
       />
+      {!exact ? (
+        <p className='text-xs text-muted-foreground'>
+          当前实际间隔为 {intervalLabel(value)}
+          （非整小时）；仅切换单位不会改动配置，调整数值后按小时换算生效。
+        </p>
+      ) : null}
       <div className='flex flex-wrap items-center justify-between gap-x-4 gap-y-2'>
         <ChipGroup
           label='常用间隔'
@@ -205,15 +246,30 @@ function IntervalSetting({
             onChange(seconds)
           }}
         />
-        <ChipGroup<IntervalUnit>
-          label='单位'
-          value={unit}
-          options={[
-            ['min', '分钟'],
-            ['hour', '小时'],
-          ]}
-          onChange={switchUnit}
-        />
+        <div className='flex flex-wrap items-center gap-2'>
+          {unit === 'hour' && value !== UPLOAD_INTERVAL_DEFAULT ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='ghost'
+              className='h-7 cursor-pointer gap-1 px-1.5 text-[11px] text-muted-foreground'
+              onClick={resetToDefault}
+              title={`恢复默认 ${intervalLabel(UPLOAD_INTERVAL_DEFAULT)}`}
+            >
+              <RotateCcw className='size-3' aria-hidden />
+              默认 {intervalLabel(UPLOAD_INTERVAL_DEFAULT)}
+            </Button>
+          ) : null}
+          <ChipGroup<IntervalUnit>
+            label='单位'
+            value={unit}
+            options={[
+              ['min', '分钟'],
+              ['hour', '小时'],
+            ]}
+            onChange={switchUnit}
+          />
+        </div>
       </div>
     </div>
   )
@@ -221,10 +277,18 @@ function IntervalSetting({
 
 export function TelemetryPane({
   interval,
+  defaultEnabled,
+  disableNonessentialTraffic,
   onIntervalChange,
+  onDefaultEnabledChange,
+  onDisableNonessentialTrafficChange,
 }: {
   interval: number
+  defaultEnabled: boolean
+  disableNonessentialTraffic: boolean
   onIntervalChange: (seconds: number) => void
+  onDefaultEnabledChange: (enabled: boolean) => void
+  onDisableNonessentialTrafficChange: (enabled: boolean) => void
 }) {
   const qc = useQueryClient()
   const dash = useQuery(dashboardQueryOptions())
@@ -238,6 +302,7 @@ export function TelemetryPane({
     queries: probed.map((vm) => ({
       ...vmQueryOptions(vm.id),
       refetchInterval: 20_000,
+      refetchIntervalInBackground: false,
       refetchOnWindowFocus: false,
     })),
   })
@@ -339,6 +404,12 @@ export function TelemetryPane({
   const pendingRemote = pendingTargets.filter((vm) => vm.node_id).length
   const fetching = dash.isFetching || details.some((d) => d.isFetching)
   const steps = pipeline(interval)
+  const offCount = slots.length - onCount
+  const savedDefaultEnabled =
+    (routing.data?.telemetry as { default_enabled?: boolean } | undefined)
+      ?.default_enabled === true
+  const willRetroactivelyEnable =
+    defaultEnabled && !savedDefaultEnabled && offCount > 0
   const official = routing.data?.official_cc as
     { sync_telemetry?: boolean } | undefined
   const codex = routing.data?.codex as
@@ -346,23 +417,21 @@ export function TelemetryPane({
 
   return (
     <div className='space-y-3'>
-      <Card className='gap-5'>
-        <CardHeader className='flex flex-wrap items-start justify-between gap-x-6 gap-y-3'>
+      <Card className='gap-0 py-0'>
+        <CardHeader className='flex flex-wrap items-start justify-between gap-x-6 gap-y-3 py-6'>
           <div className='min-w-0 space-y-1.5'>
-            <CardTitle className='text-base'>遥测</CardTitle>
+            <div className='flex flex-wrap items-center gap-2'>
+              <CardTitle className='text-base'>槽位遥测开关</CardTitle>
+              <Badge variant='secondary'>即时生效</Badge>
+            </div>
             <p className='max-w-[68ch] text-sm text-muted-foreground'>
-              每个 Claude 槽只有一个开关。写入{' '}
+              单槽开关与「全部开启 / 全部关闭」会立即下发到对应 VM（写入{' '}
               <code className='font-mono text-xs text-foreground'>
                 telemetry_disabled === false
               </code>{' '}
-              才算开，缺这个值也是关。把{' '}
-              <code className='font-mono text-xs text-foreground'>
-                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
-              </code>{' '}
-              改成 0 不会打开：关的时候播种才写成 0，开的时候写成 1。官方 CLI
-              把这个变量的任何已设置值都当成只走必要流量。旧 Go
-              遥测服务已下线，发送者是常驻 cli-node，默认关。展开槽位可提取最近
-              40 条计数日志，不含正文或身份。
+              才算开，缺这个值也是关），无需点击底部保存按钮。CRAG
+              核验原生启动策略并记录真实原生上传结果，不发送测试遥测；展开任意
+              Claude 槽可查看最近 40 条脱敏上传计数日志。
               {codexCount
                 ? ` GPT 使用独立统计链路，${codexCount} 个不在此列。`
                 : ''}
@@ -395,10 +464,9 @@ export function TelemetryPane({
               ) : null}
             </Button>
             <Button
-              size='icon'
-              variant='ghost'
-              className='size-8'
-              aria-label='重新探测'
+              size='sm'
+              variant='outline'
+              aria-label='重新检测遥测状态'
               disabled={fetching}
               onClick={() => {
                 void dash.refetch()
@@ -408,10 +476,11 @@ export function TelemetryPane({
               <RefreshCw
                 className={cn('size-4', fetching && 'motion-safe:animate-spin')}
               />
+              检测
             </Button>
           </div>
         </CardHeader>
-        <CardContent className='space-y-3'>
+        <CardContent className='space-y-3 pb-4'>
           <FleetBar counts={counts} total={slots.length} />
           <div className='flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs'>
             {counts.map(([key, n]) =>
@@ -454,34 +523,109 @@ export function TelemetryPane({
               </span>
             </div>
           ) : null}
-          <IntervalSetting value={interval} onChange={onIntervalChange} />
         </CardContent>
+        <div className='border-t border-[var(--hairline)]'>
+          {dash.isLoading ? (
+            <p className='px-6 py-5 text-sm text-muted-foreground'>读取槽位…</p>
+          ) : slots.length === 0 ? (
+            <p className='px-6 py-5 text-sm text-muted-foreground'>
+              还没有 Claude 槽。建好槽并完成官方初装后，这里会列出它的遥测状态。
+            </p>
+          ) : (
+            <ul className='divide-y divide-[var(--hairline)]'>
+              {slots.map((slot) => (
+                <SlotRow
+                  key={slot.vm.id}
+                  slot={slot}
+                  busy={busy.has(slot.vm.id) || bulk?.current === slot.vm.id}
+                  locked={!!bulk}
+                  open={open === slot.vm.id}
+                  onToggleOpen={() =>
+                    setOpen((cur) => (cur === slot.vm.id ? null : slot.vm.id))
+                  }
+                  onSet={(enabled) => void setOne(slot.vm, enabled)}
+                />
+              ))}
+            </ul>
+          )}
+        </div>
       </Card>
 
-      <Card className='gap-0 py-0'>
-        {dash.isLoading ? (
-          <p className='px-6 py-5 text-sm text-muted-foreground'>读取槽位…</p>
-        ) : slots.length === 0 ? (
-          <p className='px-6 py-5 text-sm text-muted-foreground'>
-            还没有 Claude 槽。建好槽并完成官方初装后，这里会列出它的遥测状态。
+      <Card className='gap-5'>
+        <CardHeader className='space-y-1.5'>
+          <div className='flex flex-wrap items-center gap-2'>
+            <CardTitle className='text-base'>全局遥测策略</CardTitle>
+            <Badge variant='outline'>需底部保存</Badge>
+          </div>
+          <p className='max-w-[68ch] text-sm text-muted-foreground'>
+            以下配置修改后不会立即生效，需要点击页面底部的「保存」按钮统一写入全局路由配置并同步至
+            Claude 槽。
           </p>
-        ) : (
-          <ul className='divide-y divide-[var(--hairline)]'>
-            {slots.map((slot) => (
-              <SlotRow
-                key={slot.vm.id}
-                slot={slot}
-                busy={busy.has(slot.vm.id) || bulk?.current === slot.vm.id}
-                locked={!!bulk}
-                open={open === slot.vm.id}
-                onToggleOpen={() =>
-                  setOpen((cur) => (cur === slot.vm.id ? null : slot.vm.id))
-                }
-                onSet={(enabled) => void setOne(slot.vm, enabled)}
+        </CardHeader>
+        <CardContent className='space-y-4'>
+          <IntervalSetting value={interval} onChange={onIntervalChange} />
+          <div className='space-y-2 border-t border-[var(--hairline)] pt-4'>
+            <div className='flex items-center justify-between gap-3'>
+              <div className='min-w-0'>
+                <Label
+                  htmlFor='telemetry-default-enabled'
+                  className='text-sm font-normal'
+                >
+                  默认开启遥测（保存时同步现有 Claude 槽）
+                </Label>
+                <p className='text-xs text-muted-foreground'>
+                  从关闭切为开启并保存后，除了新建 Claude
+                  槽默认开启，还会把当前所有已关闭的现有 Claude
+                  槽一并开启；关闭保存仅影响之后新建的槽，不会自动关闭现有槽。
+                </p>
+              </div>
+              <Switch
+                id='telemetry-default-enabled'
+                checked={defaultEnabled}
+                onCheckedChange={onDefaultEnabledChange}
+                aria-label='默认开启遥测（保存时同步现有 Claude 槽）'
               />
-            ))}
-          </ul>
-        )}
+            </div>
+            {willRetroactivelyEnable ? (
+              <Alert>
+                <AlertDescription className='text-xs'>
+                  注意：当前有 {offCount} 个现有 Claude
+                  槽处于关闭状态。点击底部「保存」后，这些现有槽也会一并开启遥测。
+                </AlertDescription>
+              </Alert>
+            ) : null}
+          </div>
+          <div className='flex items-center justify-between gap-3 border-t border-[var(--hairline)] pt-4'>
+            <div className='min-w-0'>
+              <Label
+                htmlFor='telemetry-disable-nonessential-traffic'
+                className='text-sm font-normal'
+              >
+                禁用非必要流量（
+                <code className='font-mono text-xs'>
+                  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+                </code>
+                ）
+              </Label>
+              <p className='text-xs text-muted-foreground'>
+                默认关闭（保持{' '}
+                <code className='font-mono text-[11px]'>unset</code>），原生{' '}
+                <code className='font-mono text-[11px]'>/usage</code>{' '}
+                用量查询与非必要请求正常可用；开启并保存后统一向各 Claude 槽写入{' '}
+                <code className='font-mono text-[11px]'>&quot;1&quot;</code>
+                ，官方 CLI 将屏蔽{' '}
+                <code className='font-mono text-[11px]'>/usage</code>{' '}
+                等非必要请求。
+              </p>
+            </div>
+            <Switch
+              id='telemetry-disable-nonessential-traffic'
+              checked={disableNonessentialTraffic}
+              onCheckedChange={onDisableNonessentialTrafficChange}
+              aria-label='禁用非必要流量'
+            />
+          </div>
+        </CardContent>
       </Card>
 
       <Card className='gap-5'>
@@ -504,7 +648,7 @@ export function TelemetryPane({
               </tr>
             </thead>
             <tbody className='divide-y divide-[var(--hairline)]'>
-              {CONTRACT.map((row) => {
+              {contractRows(disableNonessentialTraffic).map((row) => {
                 const flips = row.on !== row.off
                 return (
                   <tr key={`${row.file}:${row.key}`}>
@@ -581,7 +725,7 @@ export function TelemetryPane({
             <p>
               依次重写 {pendingTargets.length} 个槽的种子文件
               {pendingRunning
-                ? `；其中 ${pendingRunning} 个运行中，将等待原生配置确认，不中断推理或重启出口`
+                ? `；其中 ${pendingRunning} 个运行中。CRAG 若需重启，先排空再重启内核，不重启 VM 或出口`
                 : ''}
               。
             </p>
@@ -778,6 +922,8 @@ function UploadPanel({
   const log = useQuery({
     ...vmSeedUploadLogQueryOptions(id),
     refetchInterval: 10_000,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
   })
   const summary = summarizeUploads(log.data || [])
   const now = Date.now()

@@ -1,6 +1,9 @@
 # VM-native telemetry
 
-Telemetry is an explicit per-VM seed-policy opt-in. New VMs are disabled.
+Telemetry is a per-VM seed-policy opt-in. New VMs follow
+`routing.telemetry.default_enabled` (missing or false means off). Turning that
+switch on also enables every existing Claude VM; turning it off does not opt
+existing VMs out.
 `kin-seed.json` → `seed_policy.telemetry_disabled` is the only enable authority.
 Linux Docker and KVM use the existing resident cli-node, supervised by the Rust
 kernel, as the sole upstream sender. macOS native slots report `unsupported`.
@@ -74,6 +77,15 @@ are whole minutes from **60–86400** seconds. Changes are published and observe
 without restarting the VM or inference process. All events share that cadence:
 no key-event, full-queue, shutdown, credential-ready or geo-ready forced flush.
 Empty batches are not sent.
+`routing.telemetry.default_enabled` defaults to **false**. When it changes to
+true, every Claude VM is opted in and the policy is published. Changing it back
+to false only affects VMs created afterward.
+`routing.telemetry.disable_nonessential_traffic` defaults to **false**. Unless
+explicitly enabled, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is kept unset
+(and stripped from legacy `settings.json` entries) because official Claude Code
+treats any set value—including `"0"`—as essential-traffic mode, which blocks
+`/usage`; enabling it writes `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"`
+across Claude slots.
 
 ## Queue and disable semantics
 
@@ -134,6 +146,38 @@ response reports `published: true`, `applied: false`. Neither is UI success for
 runtime application. An off policy is confirmed only by native disabled state
 and an empty queue; absence or an active old state remains unconfirmed. Both
 single-VM and bulk controls can republish an unconfirmed, already-saved policy.
+
+### CRAG native Claude launch policy
+
+CRAG uses a separate Unix-socket control route, not the queue/ACK protocol
+above. `kin-seed.json` explicitly opts in with `seed_policy.telemetry_disabled:
+false`. The panel writes the guest's `CLAUDE_CONFIG_DIR/settings.json` alongside
+it. On enable it removes `DISABLE_TELEMETRY`, `CLAUDE_CODE_DISABLE_TELEMETRY`,
+and `DO_NOT_TRACK`; on disable it writes the telemetry kill switches.
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` stays unset in both states unless
+`routing.telemetry.disable_nonessential_traffic` is `true` (which writes `"1"`).
+Other kernels retain their existing settings policy.
+
+The panel checks `POST /internal/v1/telemetry/apply` and, only on a restart-required
+response, uses slot maintenance to drain requests, restart the selected CRAG
+kernel, verify again and restore the scheduling intent. Active native work or
+an unavailable worker remains unconfirmed. Stopped slots are not started.
+
+The telemetry page's recheck reads the running worker's authenticated policy
+without republishing configuration or restarting anything. It requires
+`crag_telemetry_apply_v1` (available in CRAG 3.1.4) and shows an unconfirmed
+state when the running worker cannot attest the saved policy. Workers that also
+advertise `crag_telemetry_upload_v1` observe real native Claude Code batch
+uploads to `https://api.anthropic.com/api/event_logging/v2/batch`, append
+sanitized counts-only lines (`at`, `ok`, `events`, `error`, `source: "crag"`)
+to `run/telemetry-upload.log` (capped at 40 lines), and report actual
+`upload_confirmed`, `last_upload_at`, and `last_error` in
+`POST /internal/v1/telemetry/apply` without fabricating test telemetry. Older
+CRAG workers without `crag_telemetry_upload_v1` continue to report
+`upload_confirmed: false`. The managed upload interval is not applied to CRAG's
+official Claude process.
+
+### Official initialization
 
 Official initialization's `sync_telemetry` remains default-off. When enabled, it
 publishes the existing policy; it does not opt the account in. The finalizer's
@@ -209,3 +253,33 @@ isolation, refusal to claim success with a missing required file, and preservati
 of node machine ID, OAuth config, internal token, and credentials. No production
 account or telemetry switch was touched; real KVM and successful production-node
 publication remain separate verification boundaries.
+
+## Slot Machine Profile & Identity Controls
+
+- **Per-install HMAC pepper (`KIN_MACHINE_PROFILE_PEPPER`)**:
+  Account-bound 3-OS machine profiles (`darwin` / `win32` / `linux`) derive
+  seeds via HMAC-SHA256. Operators may set `KIN_MACHINE_PROFILE_PEPPER` (recommended
+  for multi-instance deployments so all control-plane replicas share the same
+  pepper). When unset, the control plane auto-generates a 32-byte random hex
+  secret on first use and persists it in the DB `settings` table under
+  `slot_machine_profile_pepper` (matching `panel_2fa_challenge_secret`), never
+  falling back to a hardcoded source constant.
+- **CRAG kernel capability gate (`slot_machine_profile_v1` / `>= 5.0.2`)**:
+  `run/kernel.json` top-level `machine_profile` and 3-OS `telemetry.identity`
+  overrides (which omit `dmi_dir`) are only emitted when the active CRAG v2
+  kernel advertises `slot_machine_profile_v1` or software version `>= 5.0.2`.
+  Older `crag-v2 <= 5.0.0` kernels retain legacy `telemetry.dmi_dir` and omit
+  `machine_profile`.
+- **Legacy slot preservation & traits rotation**:
+  Pre-existing slots with a legacy `fingerprint.device_id` / Linux identity are
+  never lazily overwritten on the request hot path unless explicitly opted in
+  (`machine_profile_opt_in: true` or `machine_profile_mode: "3os"`). Newly
+  created Claude slots opt in automatically, and `traits` rebuilds rotate
+  `profile_generation` + `profile_reseed_nonce` + persisted `slot_epoch`.
+- **One-way OS/Git persona rewrite (default OFF)**:
+  Reversible path/tool-ID/session-ID/commit-SHA isolation runs automatically on
+  slots with an active `machine_profile`, while one-way OS/Git persona text
+  rewriting (`Platform:`, `OS Version:`, `Shell:`, `Author:`, `Co-Authored-By:`,
+  `user.email=`, `# userEmail`) is OFF by default and requires explicit opt-in
+  (`KIN_SLOT_PERSONA_REWRITE=1`, `routing.slot_persona_rewrite: true`, or
+  `vm.machine_profile.persona_rewrite: true`).

@@ -270,6 +270,65 @@ test('DNS 64/65 suppression is visible in proxy config and can be toggled', asyn
   }
 })
 
+test('the SVCB/HTTPS override is per proxy, and the pool switch writes through to every row', async () => {
+  const gw = await startGateway()
+  try {
+    const added = await api(gw, 'POST', '/api/panel/proxies/import', {
+      body: { text: '10.9.8.1:1080\n10.9.8.2:1080' },
+    })
+    assert.equal(added.status, 200, added.text)
+    const [first, second] = (added.json.data || added.json).items
+    assert.equal(first.dns_disable_svcb_https, false)
+
+    const listed = async () => {
+      const get = await api(gw, 'GET', '/api/panel/proxies')
+      const rows = (get.json.data || get.json).proxies
+      return new Map(rows.map((p) => [p.id, p.dns_disable_svcb_https]))
+    }
+
+    // The pool switch is a bulk action over the rows, not an inherited value.
+    const all = await api(gw, 'PUT', '/api/panel/proxies/config', {
+      body: { dns_disable_svcb_https: true },
+    })
+    assert.equal(all.status, 200, all.text)
+    const afterBulk = await listed()
+    assert.equal(afterBulk.get(first.id), true)
+    assert.equal(afterBulk.get(second.id), true)
+
+    // One outlet can differ from the pool, and the pool key keeps its value.
+    const one = await api(gw, 'PUT', `/api/panel/proxies/${first.id}`, {
+      body: { dns_disable_svcb_https: false },
+    })
+    assert.equal(one.status, 200, one.text)
+    assert.equal((one.json.data || one.json).proxy.dns_disable_svcb_https, false)
+    const afterOne = await listed()
+    assert.equal(afterOne.get(first.id), false)
+    assert.equal(afterOne.get(second.id), true)
+    const cfg = await api(gw, 'GET', '/api/panel/proxies/config')
+    assert.equal((cfg.json.data || cfg.json).dns_disable_svcb_https, true)
+
+    // A rename must not disturb the override.
+    const renamed = await api(gw, 'PUT', `/api/panel/proxies/${first.id}`, { body: { label: 'tokyo-1' } })
+    assert.equal(renamed.status, 200, renamed.text)
+    assert.equal((renamed.json.data || renamed.json).proxy.dns_disable_svcb_https, false)
+
+    const bad = await api(gw, 'PUT', `/api/panel/proxies/${first.id}`, {
+      body: { dns_disable_svcb_https: 'yes' },
+    })
+    assert.equal(bad.status, 400, bad.text)
+    assert.equal(bad.json.error.code, 'invalid_dns_disable_svcb_https')
+
+    // The local row has no helper of its own to carry the override.
+    const local = await api(gw, 'PUT', '/api/panel/proxies/px-local', {
+      body: { dns_disable_svcb_https: true },
+    })
+    assert.equal(local.status, 400, local.text)
+    assert.equal(local.json.error.code, 'dns_disable_svcb_https_unsupported')
+  } finally {
+    await gw.stop()
+  }
+})
+
 test('generate-auth-url requires bound SOCKS5', async () => {
   const gw = await startGateway()
   try {
@@ -370,6 +429,89 @@ test('local egress slot generates auth url and exchanges code', async () => {
   }
 })
 
+test('setup_token auth link exchanges full callback URL into Console setup-token mode without official_cc', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-setup-link-'))
+  const helper = path.join(project, 'fake-oauth-auth')
+  const capturedStdin = path.join(project, 'helper-stdin.json')
+  // Helper simulates kin-oauth-auth returning a full 5-scope setup-token grant
+  // (even without refresh_token) so the route must keep mode=setup-token + console
+  // registration rather than misclassifying it as official-setup-token.
+  fs.writeFileSync(
+    helper,
+    `#!/bin/sh\ncat > ${JSON.stringify(capturedStdin)}\nprintf '%s\\n' '{"ok":true,"credential":{"type":"setup-token","mode":"setup-token","access_token":"sk-ant-oat01-LINK-SETUP","refresh_token":"","expires_in":28800,"scope":"user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload","email":"setup-link@kin.test","email_address":"setup-link@kin.test","account_uuid":"acct-setup-link","org_uuid":"org-setup-link","organization_role":"admin","subscription_type":"max"}}'\n`,
+  )
+  fs.chmodSync(helper, 0o755)
+  seedVm({ project, oauth: false })
+  const gw = await startGateway({
+    project,
+    oauth: false,
+    readyMs: 30000,
+    env: { KIN_FAKE_SESSION_OAUTH: '0', KIN_OAUTH_AUTH_BIN: helper },
+  })
+  try {
+    const tagRes = await api(gw, 'PUT', '/api/panel/vms/vm-sim-01/supplier', {
+      body: { supplier_id: 'sup-alpha', supplier_name: 'Alpha' },
+    })
+    assert.equal(tagRes.status, 200, tagRes.text)
+
+    const gen = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/oauth/generate-auth-url', {
+      body: { flavor: 'setup_token' },
+    })
+    assert.equal(gen.status, 200, gen.text)
+    const data = gen.json.data || gen.json
+    assert.equal(data.flavor, 'setup_token')
+    const authUrl = new URL(data.auth_url)
+    const state = authUrl.searchParams.get('state')
+    assert.ok(state)
+
+    // Mistakenly pasting the authorize URL itself must 400 without consuming the session.
+    const pastedAuthUrl = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/oauth/exchange-code', {
+      body: { session_id: data.session_id, callback_url: data.auth_url, flavor: 'setup_token' },
+    })
+    assert.equal(pastedAuthUrl.status, 400, pastedAuthUrl.text)
+    assert.equal(pastedAuthUrl.json.error.code, 'code_required')
+
+    const callbackUrl = `https://platform.claude.com/oauth/code/callback?code=cb-setup-ok&state=${encodeURIComponent(state)}`
+    const ex = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/oauth/exchange-code', {
+      body: { session_id: data.session_id, callback_url: callbackUrl, flavor: 'setup_token' },
+    })
+    assert.equal(ex.status, 200, ex.text)
+    const out = ex.json.data || ex.json
+    assert.equal(out.oauth_email, 'setup-link@kin.test')
+    assert.equal(out.official_cc_bootstrap?.scheduled, false)
+    assert.equal(out.vm?.supplier_id, 'sup-alpha')
+
+    const helperInput = JSON.parse(fs.readFileSync(capturedStdin, 'utf8'))
+    assert.equal(helperInput.operation, 'exchange_code')
+    assert.equal(helperInput.code, 'cb-setup-ok')
+    assert.equal(helperInput.state, state)
+    assert.equal(helperInput.runtime_mode, 'setup-token')
+
+    const savedVm = JSON.parse(fs.readFileSync(path.join(project, 'vms', 'vm-sim-01.json'), 'utf8'))
+    assert.equal(savedVm.claude.mode, 'setup-token')
+    assert.equal(savedVm.claude.oauth_registration, 'console')
+    assert.equal(savedVm.claude.has_access, true)
+    assert.match(savedVm.claude.scope, /user:profile/)
+    assert.match(savedVm.claude.scope, /user:inference/)
+
+    // A default CAI auth link requested to commit as `type: "setup-token"` at
+    // exchange time also stamps Console registration rather than falling back to oauth.
+    const caiGen = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/oauth/generate-auth-url', { body: {} })
+    assert.equal(caiGen.status, 200, caiGen.text)
+    const caiData = caiGen.json.data || caiGen.json
+    const caiEx = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/oauth/exchange-code', {
+      body: { session_id: caiData.session_id, code: 'cai-code#cai-state', type: 'setup-token' },
+    })
+    assert.equal(caiEx.status, 200, caiEx.text)
+    const savedFromCai = JSON.parse(fs.readFileSync(path.join(project, 'vms', 'vm-sim-01.json'), 'utf8'))
+    assert.equal(savedFromCai.claude.mode, 'setup-token')
+    assert.equal(savedFromCai.claude.oauth_registration, 'console')
+  } finally {
+    await gw.stop()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 test('pasted setup token survives identity enrichment and persists inference credentials', async () => {
   const gw = await startGateway({ oauth: false })
   try {
@@ -389,11 +531,11 @@ test('pasted setup token survives identity enrichment and persists inference cre
   }
 })
 
-test('panel Claude Code exchange automatically syncs native credentials and supports manual sync', async () => {
+test('panel import syncs credentials while Claude Code OAuth requires a native terminal', async () => {
   const gw = await startGateway({ oauth: false, readyMs: 30000 })
   try {
     const gen = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/oauth/generate-auth-url', {
-      body: { flavor: 'claude_code' },
+      body: { flavor: 'cai' },
     })
     assert.equal(gen.status, 200, gen.text)
     const generated = gen.json.data || gen.json
@@ -418,7 +560,7 @@ test('panel Claude Code exchange automatically syncs native credentials and supp
     assert.equal(failed.json.error.code, 'client_credential_sync_failed')
     assert.equal(failed.text.includes(claudeDir), false)
     const retryLink = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/oauth/generate-auth-url', {
-      body: { flavor: 'claude_code' },
+      body: { flavor: 'cai' },
     })
     assert.equal(retryLink.status, 200, retryLink.text)
     const syncFailure = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/oauth/exchange-code', {
@@ -432,9 +574,14 @@ test('panel Claude Code exchange automatically syncs native credentials and supp
     const repaired = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/credentials/sync', { body: {} })
     assert.equal(repaired.status, 200, repaired.text)
     assert.equal(fs.readlinkSync(official), 'credentials.json')
+    const native = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/oauth/generate-auth-url', {
+      body: { flavor: 'claude_code' },
+    })
+    assert.equal(native.status, 409, native.text)
+    assert.equal(native.json.error.code, 'native_login_required')
     const ticket = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/shell-ticket', { body: { login: true } })
-    assert.equal(ticket.status, 409, ticket.text)
-    assert.equal(ticket.json.error.code, 'panel_login_required')
+    assert.equal(ticket.status, 200, ticket.text)
+    assert.match(ticket.json.data.cli_bin, /crag-v2\/claude-code-[^/]+\/claude$/)
   } finally {
     await gw.stop()
   }

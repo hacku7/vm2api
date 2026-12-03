@@ -111,6 +111,27 @@ export function IdentityFilters({
   const keys = (options?.keys ?? []).filter(
     (key) => !filters.userId || key.userId === filters.userId
   )
+  const vmOptions = (options?.vms ?? []).map((vm) => {
+    const code = vm.code?.trim()
+    const email = vm.email?.trim()
+    const baseName = vm.name?.trim()
+    const label = code
+      ? email
+        ? `${code} (${email})`
+        : baseName && baseName !== code
+          ? `${code} · ${baseName}`
+          : code
+      : email
+        ? baseName && baseName !== email
+          ? `${email} · ${baseName}`
+          : email
+        : baseName || vm.id
+    return {
+      id: vm.id,
+      name: label,
+      searchText: [code, email, baseName, vm.id].filter(Boolean).join(' '),
+    }
+  })
   return (
     <div className='grid gap-4 sm:grid-cols-2'>
       {isAdmin ? (
@@ -155,13 +176,13 @@ export function IdentityFilters({
       </div>
       {isAdmin ? (
         <div className='space-y-2'>
-          <Label>供应商</Label>
+          <Label>虚拟机</Label>
           <FilterCombobox
             value={filters.vmId}
-            options={options?.vms ?? []}
-            allLabel='全部供应商'
-            searchPlaceholder='搜索供应商...'
-            emptyLabel='未找到匹配的供应商'
+            options={vmOptions}
+            allLabel='全部虚拟机'
+            searchPlaceholder='搜索编号 / 邮箱 / 虚拟机...'
+            emptyLabel='未找到匹配的虚拟机'
             loading={optionsLoading}
             onChange={(vmId) => onChange({ ...filters, vmId })}
           />

@@ -12,14 +12,32 @@ import {
   type Meter,
 } from '@/features/cluster/model'
 
+const PRESSURE_TEXT = {
+  ok: '',
+  tight: '内存紧张',
+  critical: '内存告急',
+} as const
+const PRESSURE_CLASS = {
+  ok: '',
+  tight: 'font-medium text-[color:var(--status-warn)]',
+  critical: 'font-medium text-[color:var(--status-bad)]',
+} as const
+const PRESSURE_TITLE = {
+  ok: '',
+  tight: '可用内存低于阈值：新对话优先派到其他机器，已有对话照常',
+  critical: '可用内存告急：这台机器不再接新对话，已有对话照常',
+} as const
+
 function MeterCell({
   pct,
   sub,
   title,
+  subClass,
 }: {
   pct: number
   sub: string
   title?: string
+  subClass?: string
 }) {
   const hot = pct >= HOT_PCT
   return (
@@ -41,7 +59,12 @@ function MeterCell({
           {Math.round(pct)}%
         </span>
       </div>
-      <div className='field-metric mt-0.5 truncate text-[11px] text-muted-foreground'>
+      <div
+        className={cn(
+          'field-metric mt-0.5 truncate text-[11px] text-muted-foreground',
+          subClass
+        )}
+      >
         {sub}
       </div>
     </div>
@@ -65,6 +88,17 @@ function memSub(m: Meter): string {
 
 function diskSub(m: Meter): string {
   return `${gib(m.used, 0)} / ${gib(m.total, 0)}G`
+}
+
+/** Hover text lists every mount; the column itself still shows the primary disk. */
+function diskTitle(m: ClusterMachine): string {
+  const base = m.role === 'local' ? '数据目录所在磁盘' : '根分区'
+  if (!m.disks?.length) return base
+  const lines = m.disks.map(
+    (d) =>
+      `${d.device} (${d.mount})  ${gib(d.used, 0)}/${gib(d.total, 0)}G · ${Math.round(d.pct)}%`
+  )
+  return [base, ...lines].join('\n')
 }
 
 export function MachineChip({ role }: { role: ClusterMachine['role'] }) {
@@ -110,7 +144,7 @@ export function MachineTable({
             '磁盘',
             '槽位',
             '还能放',
-            '今日',
+            '今日花费 · 北京时间',
           ].map((h, i) => (
             <div
               key={h}
@@ -178,8 +212,21 @@ export function MachineTable({
               {m.mem ? (
                 <MeterCell
                   pct={m.mem.pct}
-                  sub={memSub(m.mem)}
-                  title='实际用量（不含可回收缓存）'
+                  sub={
+                    m.memPressure
+                      ? `${PRESSURE_TEXT[m.memPressure.level]} · 可用 ${(m.memPressure.ratio * 100).toFixed(0)}%`
+                      : memSub(m.mem)
+                  }
+                  subClass={
+                    m.memPressure
+                      ? PRESSURE_CLASS[m.memPressure.level]
+                      : undefined
+                  }
+                  title={
+                    m.memPressure
+                      ? PRESSURE_TITLE[m.memPressure.level]
+                      : '实际用量（不含可回收缓存）'
+                  }
                 />
               ) : (
                 <Dash />
@@ -187,8 +234,12 @@ export function MachineTable({
               {m.disk ? (
                 <MeterCell
                   pct={m.disk.pct}
-                  sub={diskSub(m.disk)}
-                  title={m.role === 'local' ? '数据目录所在磁盘' : '根分区'}
+                  sub={
+                    m.disks && m.disks.length > 1
+                      ? `${diskSub(m.disk)} · +${m.disks.length - 1} 盘`
+                      : diskSub(m.disk)
+                  }
+                  title={diskTitle(m)}
                 />
               ) : (
                 <Dash sub={m.cpu ? '没读到' : undefined} />

@@ -1,11 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { isClaudeCodeFamilyRequest } from '../../src/lib/identity/claude-code-only.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { handleUserCountTokens } from '../../src/lib/protocol/user-count-tokens.mjs'
 import { validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
 import {
+  CRS_OFFICIAL_AGENT_PROMPT,
+  CRS_OFFICIAL_CLI_SYSTEM,
   applyCrsUnofficialPersona,
+  computeClaudeCodeFingerprint,
   isOfficialClaudeCodeTraffic,
   isProxiedOfficialClaudeCode,
 } from '../../src/lib/identity/crs-persona.mjs'
@@ -13,16 +19,24 @@ import {
 const CLI_UA = 'claude-cli/2.1.293 (external, cli)'
 const SESSION = '11111111-2222-4333-8444-555555555555'
 const USER_ID = JSON.stringify({ device_id: 'd'.repeat(64), session_id: SESSION })
-const BILLING = 'x-anthropic-billing-header: cc_version=2.1.293.9; cc_entrypoint=cli; cch=ab;'
-// Header set a real 2.1.280 CLI sent on both /v1/messages and count_tokens.
+const billingFor = (ver, text, ep = 'cli') =>
+  `x-anthropic-billing-header: cc_version=${ver}.${computeClaudeCodeFingerprint(text, ver)}; cc_entrypoint=${ep};`
+const BILLING = billingFor('2.1.293', 'hi', 'cli')
+// Complete header set a real CLI sends on both /v1/messages and count_tokens.
 const CLI_HEADERS = {
   'user-agent': CLI_UA,
   'x-app': 'cli',
   'anthropic-version': '2023-06-01',
+  'anthropic-dangerous-direct-browser-access': 'true',
   'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14',
   'x-stainless-lang': 'js',
+  'x-stainless-os': 'Linux',
+  'x-stainless-arch': 'x64',
   'x-stainless-runtime': 'node',
-  'x-stainless-package-version': '0.112.1',
+  'x-stainless-runtime-version': 'v26.12.1',
+  'x-stainless-package-version': '0.128.0',
+  'x-stainless-retry-count': '0',
+  'x-stainless-timeout': '600',
   'x-claude-code-session-id': SESSION,
 }
 const OFFICIAL_BODY = {
@@ -55,7 +69,7 @@ const DESKTOP_HEADERS = {
 const DESKTOP_BODY = {
   ...OFFICIAL_BODY,
   system: [
-    { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.299.fa6; cc_entrypoint=local-agent;' },
+    { type: 'text', text: billingFor('2.1.299', 'hi', 'local-agent') },
     { type: 'text', text: "You are Claude Code, built on Anthropic's Claude Agent SDK." },
   ],
 }
@@ -172,7 +186,7 @@ test('Claude Code family recognition: max_tokens 1 is not a bypass for arbitrary
 
 const REACHED = new Error('reached-scheduler')
 
-function protocolHarness({ routing, body, healthMonitor }) {
+function protocolHarness({ routing, body, healthMonitor, logs = [], users = null, onRun = null, routingConfigPath }) {
   const response = { headersSent: false, on() {}, once() {}, off() {}, write() {}, end() {} }
   const stats = { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 }
   const handler = createHandleProtocol({
@@ -191,23 +205,30 @@ function protocolHarness({ routing, body, healthMonitor }) {
       limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
       paths: {},
     },
-    requestLog: { start: () => ({ request_id: 'cc-only-test' }), finish() {} },
+    requestLog: {
+      start: () => ({ request_id: 'cc-only-test' }),
+      finish(_ctx, entry) {
+        logs.push(entry)
+      },
+    },
     stickyRouter: {},
     accountQuota: {},
-    apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {}, users },
     apiScheduler: {
-      pick: () => {
+      matchEndpoints: () => {
         throw REACHED
       },
     },
     failoverRunner: {
-      run: async () => {
+      run: async (args) => {
+        onRun?.(args)
         throw REACHED
       },
     },
     apiEndpointStore: {},
     stats,
     getRoutingConfig: () => routing,
+    routingConfigPath,
     groupsRepo: { rateMultiplier: () => 1 },
     getHealthMonitor: () => healthMonitor,
   })
@@ -222,8 +243,10 @@ async function runProtocol({
   healthMonitor,
   apiKeyKind = 'managed',
   apiKeyRecord = { category: 'api' },
+  routingConfigPath,
+  onRun,
 }) {
-  const { handler, response } = protocolHarness({ routing, body, healthMonitor })
+  const { handler, response } = protocolHarness({ routing, body, healthMonitor, routingConfigPath, onRun })
   const req = {
     method: 'POST',
     url: '/v1/messages',
@@ -236,6 +259,9 @@ async function runProtocol({
     once() {},
     off() {},
   }
+  response.on = (event, listener) => {
+    if (event === 'finish') response.finish = listener
+  }
   let reached = false
   try {
     await handler.handleProtocol(req, response, protocol, '/v1/messages')
@@ -243,11 +269,41 @@ async function runProtocol({
     if (error !== REACHED) throw error
     reached = true
   }
-  return { reached, status: response.status, code: response.body?.error?.code }
+  response.finish?.()
+  return {
+    reached,
+    status: response.status,
+    code: response.body?.error?.code,
+  }
 }
 
 const AXIOS = { 'user-agent': 'axios/1.7' }
 const BLOCKED = { reached: false, status: 403, code: 'claude_code_only' }
+
+test('switch on: 403 tells the caller to use the official client and logs that reason', async () => {
+  const logs = []
+  const { handler, response } = protocolHarness({ routing: ON, body: THIRD_PARTY_BODY, logs })
+  const req = {
+    method: 'POST',
+    url: '/v1/messages',
+    headers: { authorization: 'Bearer sk-vm-api', ...AXIOS },
+    apiKeyKind: 'managed',
+    apiKeyRecord: { category: 'api' },
+    once() {},
+    off() {},
+  }
+  response.on = (event, listener) => {
+    if (event === 'finish') response.finish = listener
+  }
+  await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages')
+  response.finish?.()
+  const message = '当前仅允许官方 Claude Code 客户端调用 Claude 模型。请使用 Claude 官方客户端。'
+  assert.equal(response.body?.error?.message, message)
+  assert.equal(logs.at(-1).error_code, 'claude_code_only')
+  assert.equal(logs.at(-1).final_state, 'claude_code_only')
+  assert.equal(logs.at(-1).error_message, message)
+  assert.equal(logs.at(-1).status, 403)
+})
 
 test('switch on: third-party Claude requests are 403 before any account is picked', async () => {
   assert.deepEqual(await runProtocol({ routing: ON, body: THIRD_PARTY_BODY, headers: AXIOS }), BLOCKED)
@@ -269,7 +325,7 @@ test('switch on: health probes are refused, never answered from the probe cache'
     },
   }
   assert.deepEqual(await runProtocol({ routing: ON, body: THIRD_PARTY_BODY, headers: AXIOS, healthMonitor }), BLOCKED)
-  // sub2api's account test carries the CLI banner; even with a full CLI header set it is a probe.
+  // The account probe carries the CLI banner but is still a probe with a full CLI header set.
   const accountTest = {
     model: 'claude-sonnet-5',
     max_tokens: 1024,
@@ -299,6 +355,56 @@ test('switch on: local-agent desktop reaches the scheduler without relay detecti
   assert.deepEqual(await runProtocol({ routing, body, headers: DESKTOP_HEADERS }), BLOCKED)
 })
 
+const OPENCLAW_SYSTEM =
+  'You are a personal assistant running inside OpenClaw.\n\n## OpenClaw Control\nUse the configured workspace.'
+const DRIFTED_AGENT = `${CRS_OFFICIAL_AGENT_PROMPT}\n\n# New Section\nVerify the result before replying.`
+const cliBilling = { type: 'text', text: BILLING }
+const identity = { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }
+
+for (const [name, texts, expectOfficial, relocated] of [
+  ['a separate OpenClaw block', [DRIFTED_AGENT, OPENCLAW_SYSTEM], false, true],
+  ['an official prompt with a new section', [DRIFTED_AGENT], true, false],
+  [
+    'a suffix combined with the official prompt (V5)',
+    [`${CRS_OFFICIAL_AGENT_PROMPT}\n\n${OPENCLAW_SYSTEM}`],
+    false,
+    true,
+  ],
+]) {
+  test(`handleProtocol with official CLI headers: ${name}`, async (t) => {
+    // Default official preset runs the ingress relocation gate (Mode 3 zero preserves caller system[]).
+    const routing = { compatibility: { persona_preset: 'official', detect_proxied_official_cc: false } }
+    const dir = mkdtempSync(join(tmpdir(), 'cc-system-relocation-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const routingConfigPath = join(dir, 'routing.json')
+    writeFileSync(routingConfigPath, JSON.stringify(routing))
+
+    const contentBlocks = texts.map((text) => ({ type: 'text', text }))
+    const body = {
+      ...OFFICIAL_BODY,
+      system: [cliBilling, identity, ...contentBlocks],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }
+    assert.equal(isOfficialClaudeCodeTraffic(CLI_HEADERS, body), expectOfficial)
+    let outbound
+    const result = await runProtocol({
+      routing,
+      routingConfigPath,
+      body,
+      headers: CLI_HEADERS,
+      apiKeyKind: 'master',
+      onRun: ({ canonicalBody }) => {
+        outbound = canonicalBody
+      },
+    })
+    assert.equal(result.reached, true)
+    // Ingress strips caller billing before failoverRunner; persona renders billing per attempt.
+    assert.deepEqual(outbound.system, relocated ? [identity] : body.system.slice(1))
+    const expectedContent = relocated ? [...contentBlocks, ...body.messages[0].content] : body.messages[0].content
+    assert.deepEqual(outbound.messages, [{ role: 'user', content: expectedContent }])
+  })
+}
+
 test('switch on: master-key pinned panel diagnostics are not inbound clients', async () => {
   const result = await runProtocol({
     routing: ON,
@@ -307,6 +413,37 @@ test('switch on: master-key pinned panel diagnostics are not inbound clients', a
     apiKeyKind: 'master',
   })
   assert.equal(result.reached, true)
+})
+
+test('an admin-owned key pins a slot but stays an inbound client', async () => {
+  const users = { getById: (id) => ({ a1: { role: 'admin' }, u1: { role: 'user' } })[id] || null }
+  const run = async (userId, routing, body, headers) => {
+    const seen = []
+    const { handler, response } = protocolHarness({ routing, body, users, onRun: (args) => seen.push(args) })
+    const req = {
+      method: 'POST',
+      url: '/v1/messages',
+      headers: { authorization: 'Bearer sk-vm-api', ...headers, 'x-kin-vm': 'vm-01' },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { category: 'oauth', user_id: userId },
+      once() {},
+      off() {},
+    }
+    await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages').catch((error) => {
+      if (error !== REACHED) throw error
+    })
+    return { status: response.status, args: seen[0] }
+  }
+  const admin = await run('a1', {}, OFFICIAL_BODY, CLI_HEADERS)
+  assert.equal(admin.args.pinVmId, 'vm-01')
+  assert.deepEqual(admin.args.ownerScope, { type: 'platform' })
+  const tenant = await run('u1', {}, OFFICIAL_BODY, CLI_HEADERS)
+  assert.equal(tenant.args.pinVmId, null)
+  assert.deepEqual(tenant.args.ownerScope, { type: 'user', userId: 'u1' })
+  // The pin does not exempt an admin's key from the Claude Code only gate.
+  const gated = await run('a1', ON, THIRD_PARTY_BODY, AXIOS)
+  assert.equal(gated.status, 403)
+  assert.equal(gated.args, undefined)
 })
 
 test('switch off: third-party Claude requests are not gated', async () => {
@@ -324,7 +461,7 @@ test('switch on: GPT models are never gated', async () => {
   assert.notEqual(result.code, 'claude_code_only')
 })
 
-function countTokensDeps(routing, model) {
+function countTokensDeps(routing, model, extra = {}) {
   const seen = { peeked: 0 }
   return {
     seen,
@@ -334,7 +471,7 @@ function countTokensDeps(routing, model) {
         seen.body = body
       },
       requireAuth: () => true,
-      readBody: async () => ({ model, messages: [{ role: 'user', content: 'hi' }] }),
+      readBody: async () => ({ model, messages: [{ role: 'user', content: 'hi' }], ...extra }),
       cfg: { limits: { max_body_bytes: 4096 } },
       stickyRouter: { extractPoolKey: () => null },
       getRoutingConfig: () => routing,
@@ -379,20 +516,26 @@ const SIDE_HEADERS = {
   ...CLI_HEADERS,
   'anthropic-beta': 'interleaved-thinking-2025-05-14,context-management-2025-06-27,effort-2025-11-24',
 }
+const WEB_SEARCH_TEXT = 'Perform a web search for the query: vm2api'
+const WEB_FETCH_TEXT = '\nWeb page content:\n---\nExample Domain\n---\n\nWhat is this page about?'
+const SIDE_SYSTEM_SEARCH = [
+  { type: 'text', text: billingFor('2.1.293', WEB_SEARCH_TEXT, 'cli') },
+  { type: 'text', text: "You are a Claude agent, built on Anthropic's Claude Agent SDK." },
+]
 const SIDE_SYSTEM = [
-  { type: 'text', text: BILLING },
+  { type: 'text', text: billingFor('2.1.293', WEB_FETCH_TEXT, 'cli') },
   { type: 'text', text: "You are a Claude agent, built on Anthropic's Claude Agent SDK." },
 ]
 const WEB_SEARCH_TURN = {
   model: 'claude-haiku-5',
   max_tokens: 32000,
   system: [
-    ...SIDE_SYSTEM,
+    ...SIDE_SYSTEM_SEARCH,
     { type: 'text', text: 'You run a web search for another Claude model, which is waiting on the result.' },
   ],
   tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 8 }],
   metadata: { user_id: USER_ID },
-  messages: [{ role: 'user', content: [{ type: 'text', text: 'Perform a web search for the query: vm2api' }] }],
+  messages: [{ role: 'user', content: [{ type: 'text', text: WEB_SEARCH_TEXT }] }],
 }
 const WEB_FETCH_SUMMARY = {
   model: 'claude-haiku-5',
@@ -402,7 +545,7 @@ const WEB_FETCH_SUMMARY = {
   messages: [
     {
       role: 'user',
-      content: [{ type: 'text', text: '\nWeb page content:\n---\nExample Domain\n---\n\nWhat is this page about?' }],
+      content: [{ type: 'text', text: WEB_FETCH_TEXT }],
     },
   ],
 }
@@ -554,4 +697,274 @@ test('switch on: OMP inside the Claude Code envelope is refused', async () => {
   }
   assert.equal(isClaudeCodeFamilyRequest(CLI_HEADERS, omp), false)
   assert.deepEqual(await runProtocol({ routing: ON, body: omp, headers: CLI_HEADERS }), BLOCKED)
+})
+
+// OpenClaw drives the official CLI and appends its own prompt to the CLI system.
+const OPENCLAW_BODY = {
+  ...OFFICIAL_BODY,
+  system: [
+    ...OFFICIAL_BODY.system,
+    {
+      type: 'text',
+      text: 'You are a personal assistant running inside OpenClaw.\n## OpenClaw Control\nDo not invent commands.',
+    },
+  ],
+}
+const OPENCLAW_TOOLS_BODY = {
+  ...OFFICIAL_BODY,
+  tools: [{ name: 'mcp__openclaw__memory_get', input_schema: { type: 'object' } }],
+}
+const BLOCK_OPENCLAW = { compatibility: { blocked_clients: { openclaw: true } } }
+const CLIENT_BLOCKED = { reached: false, status: 403, code: 'client_blocked' }
+
+test('blocked_clients: OpenClaw is recognised by its system prompt or tool names only', async () => {
+  const { detectBlockableClient } = await import('../../src/lib/identity/blocked-clients.mjs')
+  assert.equal(detectBlockableClient(OPENCLAW_BODY)?.id, 'openclaw')
+  assert.equal(detectBlockableClient(OPENCLAW_TOOLS_BODY)?.id, 'openclaw')
+  // A system/developer *turn* is not read, even though it is where an OpenAI-shaped
+  // caller puts its system prompt. The gate upstream only checks that the model is
+  // Anthropic, and this gateway serves OpenAI-shaped requests against Claude models,
+  // so on that path this text is authored by whoever is calling -- indistinguishable
+  // from the user message below. Nothing real is lost: these clients drive the
+  // official CLI, so they arrive Anthropic-shaped with a true `system`.
+  assert.equal(
+    detectBlockableClient({ messages: [{ role: 'system', content: 'Docs: https://docs.openclaw.ai' }] }),
+    null,
+  )
+  assert.equal(
+    detectBlockableClient({ messages: [{ role: 'developer', content: 'You are running inside OpenClaw' }] }),
+    null,
+  )
+  // Talking about OpenClaw in the conversation is not being OpenClaw.
+  assert.equal(
+    detectBlockableClient({
+      ...OFFICIAL_BODY,
+      messages: [{ role: 'user', content: 'how do I install openclaw? running inside OpenClaw' }],
+    }),
+    null,
+  )
+  assert.equal(detectBlockableClient(OFFICIAL_BODY), null)
+})
+
+test('blocked_clients: off by default, OpenClaw on blocks it before any account is picked', async () => {
+  assert.equal((await runProtocol({ routing: {}, body: OPENCLAW_BODY, headers: CLI_HEADERS })).reached, true)
+  assert.equal(
+    (
+      await runProtocol({
+        routing: { compatibility: { blocked_clients: { openclaw: false } } },
+        body: OPENCLAW_BODY,
+        headers: CLI_HEADERS,
+      })
+    ).reached,
+    true,
+  )
+  assert.deepEqual(
+    await runProtocol({ routing: BLOCK_OPENCLAW, body: OPENCLAW_BODY, headers: CLI_HEADERS }),
+    CLIENT_BLOCKED,
+  )
+  assert.deepEqual(
+    await runProtocol({ routing: BLOCK_OPENCLAW, body: OPENCLAW_TOOLS_BODY, headers: AXIOS }),
+    CLIENT_BLOCKED,
+  )
+  // Official Claude Code and GPT models are untouched.
+  assert.equal(
+    (await runProtocol({ routing: BLOCK_OPENCLAW, body: OFFICIAL_BODY, headers: CLI_HEADERS })).reached,
+    true,
+  )
+  assert.equal(
+    (await runProtocol({ routing: BLOCK_OPENCLAW, body: { ...OPENCLAW_BODY, model: 'gpt-5.5' }, headers: AXIOS }))
+      .reached,
+    true,
+  )
+})
+
+test('blocked_clients: the 403 names the client and is logged as client_blocked', async () => {
+  const logs = []
+  const { handler, response } = protocolHarness({ routing: BLOCK_OPENCLAW, body: OPENCLAW_BODY, logs })
+  const req = {
+    method: 'POST',
+    url: '/v1/messages',
+    headers: { authorization: 'Bearer sk-vm-api', ...CLI_HEADERS },
+    apiKeyKind: 'managed',
+    apiKeyRecord: { category: 'api' },
+    once() {},
+    off() {},
+  }
+  response.on = (event, listener) => {
+    if (event === 'finish') response.finish = listener
+  }
+  await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages')
+  response.finish?.()
+  assert.equal(response.body?.error?.message, '当前不支持 OpenClaw 客户端调用 Claude 模型。')
+  assert.equal(response.body?.error?.details?.client, 'openclaw')
+  assert.equal(logs.at(-1).error_code, 'client_blocked')
+  assert.equal(logs.at(-1).final_state, 'client_blocked')
+  assert.equal(logs.at(-1).status, 403)
+})
+
+test('blocked_clients: count_tokens follows the same switch', async () => {
+  const tools = OPENCLAW_TOOLS_BODY.tools
+  const blocked = countTokensDeps(BLOCK_OPENCLAW, 'claude-sonnet-5', { tools })
+  await handleUserCountTokens({ headers: CLI_HEADERS }, {}, blocked.deps)
+  assert.equal(blocked.seen.status, 403)
+  assert.equal(blocked.seen.body.error.code, 'client_blocked')
+  assert.equal(blocked.seen.peeked, 0)
+  const open = countTokensDeps({}, 'claude-sonnet-5', { tools })
+  await handleUserCountTokens({ headers: CLI_HEADERS }, {}, open.deps)
+  assert.equal(open.seen.status, 200)
+})
+
+test('routing patch validates blocked_clients', async () => {
+  const { blockedClientsFromRouting } = await import('../../src/lib/identity/blocked-clients.mjs')
+  const problems = (compat) => validatePersonaRoutingPatch({ compatibility: compat })
+  const text = (r) => JSON.stringify(r)
+  assert.doesNotMatch(text(problems({ blocked_clients: { openclaw: true } })), /blocked_clients/)
+  for (const r of [problems({ blocked_clients: { openclaw: 'yes' } }), problems({ blocked_clients: [] })])
+    assert.match(text(r), /blocked_clients/)
+  // An unknown id is ignored, not rejected, the same way blockedClientsFromRouting
+  // reads it. Rejecting it would mean that once an entry is retired or renamed, the
+  // key left behind in routing.json fails every later protocol-settings save --
+  // including saves that have nothing to do with blocked_clients.
+  assert.doesNotMatch(text(problems({ blocked_clients: { nope: true } })), /blocked_clients/)
+  assert.doesNotMatch(text(problems({ claude_code_only: true, blocked_clients: { retired: true } })), /blocked_clients/)
+  assert.deepEqual(blockedClientsFromRouting({ compatibility: { blocked_clients: { nope: true } } }), [])
+})
+
+const T3_CODE_SYSTEM =
+  "<runtime_info>In case you're asked: you are running in T3 Code through the Claude Code harness. No need to mention this otherwise.</runtime_info>"
+const T3_CODE_BODY = {
+  ...OFFICIAL_BODY,
+  system: [...OFFICIAL_BODY.system, { type: 'text', text: T3_CODE_SYSTEM }],
+}
+const T3_CODE_TOOLS_BODY = {
+  ...OFFICIAL_BODY,
+  tools: [
+    { name: 'mcp__t3-code__request_secret', input_schema: { type: 'object' } },
+    { name: 'mcp__t3-code__send_to_user', input_schema: { type: 'object' } },
+  ],
+}
+const BLOCK_T3_CODE = { compatibility: { blocked_clients: { t3_code: true } } }
+
+test('blocked_clients: T3 Code matches application system markers and MCP tools, not discussion', async () => {
+  const { detectBlockableClient } = await import('../../src/lib/identity/blocked-clients.mjs')
+  for (const body of [
+    T3_CODE_BODY,
+    { system: T3_CODE_SYSTEM },
+    { system: [{ type: 'text', text: '## T3 Code orchestration\nUse the configured tools.' }] },
+    ...T3_CODE_TOOLS_BODY.tools.map((tool) => ({ tools: [tool] })),
+    { tools: [{ type: 'function', function: { name: 'mcp__t3-code__send_to_user' } }] },
+  ]) {
+    assert.equal(detectBlockableClient(body)?.id, 't3_code')
+  }
+  for (const body of [
+    OFFICIAL_BODY,
+    { system: 'Explain how T3 Code differs from Claude Code.' },
+    { system: '## T3 Code orchestration examples' },
+    { tools: [{ name: 'mcp__t3-code-example__read' }] },
+    { tools: [{ name: 'mcp__other__t3_code' }] },
+    ...['user', 'assistant', 'system', 'developer'].map((role) => ({
+      messages: [{ role, content: T3_CODE_SYSTEM + '\n## T3 Code orchestration' }],
+    })),
+  ]) {
+    assert.equal(detectBlockableClient(body), null)
+  }
+})
+
+test('blocked_clients: T3 Code is opt-in and refused before scheduling even with official passthrough', async () => {
+  for (const routing of [{}, { compatibility: { blocked_clients: { t3_code: false } } }, BLOCK_OPENCLAW]) {
+    assert.equal((await runProtocol({ routing, body: T3_CODE_BODY, headers: CLI_HEADERS })).reached, true)
+  }
+  for (const body of [T3_CODE_BODY, T3_CODE_TOOLS_BODY]) {
+    for (const compatibility of [
+      BLOCK_T3_CODE.compatibility,
+      { ...BLOCK_T3_CODE.compatibility, claude_code_only: true, official_cc_passthrough: true },
+    ]) {
+      assert.deepEqual(await runProtocol({ routing: { compatibility }, body, headers: CLI_HEADERS }), CLIENT_BLOCKED)
+    }
+  }
+  // A relay may rewrite the UA; body-owned tool markers still identify T3 Code.
+  assert.deepEqual(
+    await runProtocol({ routing: BLOCK_T3_CODE, body: T3_CODE_TOOLS_BODY, headers: AXIOS }),
+    CLIENT_BLOCKED,
+  )
+  for (const [body, headers] of [
+    [OFFICIAL_BODY, CLI_HEADERS],
+    [DESKTOP_BODY, DESKTOP_HEADERS],
+    [OPENCLAW_BODY, CLI_HEADERS],
+  ]) {
+    assert.equal((await runProtocol({ routing: BLOCK_T3_CODE, body, headers })).reached, true)
+  }
+  assert.equal(
+    (await runProtocol({ routing: BLOCK_T3_CODE, body: { ...T3_CODE_BODY, model: 'gpt-5.5' }, headers: AXIOS }))
+      .reached,
+    true,
+  )
+})
+
+test('blocked_clients: a disabled signature cannot mask an enabled client', async () => {
+  const mixed = { ...OPENCLAW_BODY, tools: T3_CODE_TOOLS_BODY.tools }
+  for (const routing of [BLOCK_T3_CODE, BLOCK_OPENCLAW]) {
+    assert.deepEqual(await runProtocol({ routing, body: mixed, headers: CLI_HEADERS }), CLIENT_BLOCKED)
+  }
+})
+
+test('blocked_clients: T3 Code rejection logs client_blocked and never reaches the scheduler', async () => {
+  const logs = []
+  let scheduled = false
+  const { handler, response } = protocolHarness({
+    routing: BLOCK_T3_CODE,
+    body: T3_CODE_BODY,
+    logs,
+    onRun: () => {
+      scheduled = true
+    },
+  })
+  response.on = (event, listener) => {
+    if (event === 'finish') response.finish = listener
+  }
+  await handler.handleProtocol(
+    {
+      method: 'POST',
+      url: '/v1/messages',
+      headers: { authorization: 'Bearer sk-vm-api', ...CLI_HEADERS },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { category: 'api' },
+      once() {},
+      off() {},
+    },
+    response,
+    'anthropic.messages',
+    '/v1/messages',
+  )
+  response.finish?.()
+  assert.equal(scheduled, false)
+  assert.equal(response.body?.error?.message, '当前不支持 T3 Code 客户端调用 Claude 模型。')
+  assert.equal(response.body?.error?.details?.client, 't3_code')
+  assert.equal(logs.at(-1).error_code, 'client_blocked')
+  assert.equal(logs.at(-1).final_state, 'client_blocked')
+  assert.equal(logs.at(-1).status, 403)
+})
+
+test('blocked_clients: T3 Code count_tokens uses the same switch before account lookup', async () => {
+  const extra = { tools: T3_CODE_TOOLS_BODY.tools }
+  const blocked = countTokensDeps(BLOCK_T3_CODE, 'claude-sonnet-5', extra)
+  await handleUserCountTokens({ headers: CLI_HEADERS }, {}, blocked.deps)
+  assert.equal(blocked.seen.status, 403)
+  assert.equal(blocked.seen.body.error.code, 'client_blocked')
+  assert.equal(blocked.seen.body.error.details.client, 't3_code')
+  assert.equal(blocked.seen.peeked, 0)
+  const open = countTokensDeps({}, 'claude-sonnet-5', extra)
+  await handleUserCountTokens({ headers: CLI_HEADERS }, {}, open.deps)
+  assert.equal(open.seen.status, 200)
+})
+
+test('routing patch validates and preserves independent T3 Code and OpenClaw switches', async () => {
+  const { blockedClientsFromRouting } = await import('../../src/lib/identity/blocked-clients.mjs')
+  const compatibility = { blocked_clients: { openclaw: false, t3_code: true } }
+  assert.doesNotMatch(JSON.stringify(validatePersonaRoutingPatch({ compatibility })), /blocked_clients/)
+  assert.deepEqual(blockedClientsFromRouting({ compatibility }), ['t3_code'])
+  assert.match(
+    JSON.stringify(validatePersonaRoutingPatch({ compatibility: { blocked_clients: { t3_code: 'yes' } } })),
+    /blocked_clients.t3_code/,
+  )
 })

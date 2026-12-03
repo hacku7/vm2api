@@ -6,7 +6,7 @@
  */
 import path from 'node:path'
 import { listVms, getVm } from '../src/lib/vm/vm-registry.mjs'
-import { atomicWriteJson } from '../src/lib/vm/vm-file.mjs'
+import { atomicWriteJson, resolveProjectRoot } from '../src/lib/vm/vm-file.mjs'
 import { loadVmIdentity, persistVmSettings } from '../src/lib/identity/vm-identity.mjs'
 import {
   defaultSeedPolicy,
@@ -15,7 +15,7 @@ import {
 } from '../src/lib/protocol/seed-policy.mjs'
 import { syncWorkerTelemetry } from '../src/lib/vm/vm-runtime.mjs'
 
-const root = process.argv[2] || '/opt/kin-gateway'
+const root = resolveProjectRoot(process.argv[2])
 const enable = !/^off|false|0|disable/i.test(String(process.argv[3] || 'on'))
 const ids = listVms(root).map((vm) => vm.id)
 const missing = []
@@ -55,8 +55,8 @@ for (const id of ids) {
     const keysPresent = killKeys.filter((key) => Object.prototype.hasOwnProperty.call(env, key))
     const nonessential = env[NONESSENTIAL_TRAFFIC_ENV_KEY]
     const ok = enable
-      ? keysPresent.length === 0 && nonessential === '1'
-      : keysPresent.includes('DISABLE_TELEMETRY') && nonessential === '0'
+      ? keysPresent.length === 0 && nonessential === undefined
+      : keysPresent.includes('DISABLE_TELEMETRY') && nonessential === undefined
     if (!ok) {
       failed += 1
       missing.push(id)

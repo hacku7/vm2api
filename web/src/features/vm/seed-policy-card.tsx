@@ -233,6 +233,7 @@ export function SeedPolicyCard({
   seed,
   slot,
   telemetry,
+  cragTelemetry,
   onSave,
   saving,
   readError,
@@ -246,6 +247,7 @@ export function SeedPolicyCard({
   seed: VmSeedSettings
   slot: SeedSlotContext
   telemetry?: ObservedTelemetry | null
+  cragTelemetry: boolean
   onSave: (next: Record<string, unknown>) => Promise<unknown>
   saving: boolean
   readError?: string | null
@@ -460,9 +462,11 @@ export function SeedPolicyCard({
             id='seed-telemetry'
             label='遥测'
             detail={
-              on
-                ? '只允许本 VM 的必要原生 1P 事件按周期合批；其他非必要流量仍受限。'
-                : '停止采集和新发送、取消未完成上传并清空队列；以 VM 确认为准。'
+              cragTelemetry
+                ? '使用原生 settings.json 和 CRAG 启动策略；生效可能需要排空并重启内核，真实上传结果同步记入计数日志。'
+                : on
+                  ? '只允许本 VM 的必要原生 1P 事件按周期合批；其他非必要流量仍受限。'
+                  : '停止采集和新发送、取消未完成上传并清空队列；以 VM 确认为准。'
             }
             checked={on}
             disabled={

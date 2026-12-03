@@ -24,7 +24,13 @@ function isToolPayload(block) {
   if (!block || typeof block !== 'object' || Array.isArray(block)) return false
   const type = String(block.type || '')
   if (!type) return false
-  return type === 'tool_result' || type === 'function_call_output' || type.endsWith('_tool_result')
+  return (
+    type === 'tool_use' ||
+    type === 'tool_result' ||
+    type === 'reasoning' ||
+    type === 'thinking' ||
+    /(?:^|_)(?:tool_use|tool_result|call|call_output)$/.test(type)
+  )
 }
 
 function contentToText(content, includeToolResults = true) {
@@ -125,11 +131,9 @@ function collectRefusalUserParts(inbound, body = inbound, options = {}) {
   const ctx = options.ctx || null
   const intercept = options.interceptSession
   const seen = new Set(intercept?.seen || [])
-  const parts = intercept?.parts?.length && historyPrefixIntact(body, intercept, ctx) ? [...intercept.parts] : []
-  const startIndexes =
-    intercept?.parts?.length && historyPrefixIntact(body, intercept, ctx)
-      ? [intercept.messageIds.length, intercept.messageIds.length]
-      : [0, 0]
+  const intact = Boolean(intercept?.parts?.length && historyPrefixIntact(body, intercept, ctx))
+  const parts = intact ? [...intercept.parts] : []
+  const startIndexes = intact ? [intercept.messageIds.length, intercept.messageIds.length] : [0, 0]
   if (!parts.length) seen.clear()
   for (let s = 0; s < 2; s++) {
     const src = s === 0 ? inbound : body

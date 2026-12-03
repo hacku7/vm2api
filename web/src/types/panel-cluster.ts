@@ -44,6 +44,8 @@ export type ClusterApiNode = {
     active: number
   } | null
   install: DockerInstallJob | null
+  /** 宿主内存压力（调度用）；未采样为 null。 */
+  memory_pressure?: HostMemoryPressure | null
   /** 直连通道（kin-slot-gate，TLS）；未配置为 null。令牌与证书指纹从不返回。 */
   direct_link?: ClusterDirectLink | null
 }
@@ -57,6 +59,15 @@ export type ClusterDirectLink = {
   error: string | null
   gate_error: string | null
   checked_at: string | null
+}
+
+/** A real block-device mount, on `df`'s byte scale. Optional API addition. */
+export type ClusterDisk = {
+  device: string
+  mount: string
+  total: number
+  used: number
+  pct: number
 }
 
 export type NodeHostStats = {
@@ -74,6 +85,8 @@ export type NodeHostStats = {
   disk_total?: number | null
   disk_used?: number | null
   disk_pct?: number | null
+  /** All real block-device mounts; absent on older servers. */
+  disks?: ClusterDisk[]
 }
 
 export type DockerInstallJob = {
@@ -240,6 +253,8 @@ export type ClusterLocalStatus = {
     slots_mem?: number | null
     error: string | null
   }
+  /** All real block-device mounts visible to the control plane; absent on older servers. */
+  disks?: ClusterDisk[]
   /** 控制面数据目录所在磁盘，口径同 df；旧服务端没有。 */
   disk?: {
     disk_total: number | null
@@ -252,4 +267,11 @@ export type ClusterLocalStatus = {
     accel: 'kvm' | 'tcg' | null
     error: string | null
   }
+}
+
+/** 整台机器的内存压力：tight 新对话优先去别的机器，critical 不再接新对话。 */
+export type HostMemoryPressure = {
+  level: 'ok' | 'tight' | 'critical'
+  /** MemAvailable / MemTotal */
+  ratio: number
 }

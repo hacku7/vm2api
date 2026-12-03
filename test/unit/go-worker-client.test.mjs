@@ -7,7 +7,10 @@ import path from 'node:path'
 import {
   callGoWorker,
   finalizeWorkerPayload,
+  prepareWorkerPayload,
+  purifyCragCallerHeaders,
   streamGoWorker,
+  workerEnvelope,
   workerHealth,
   usageFromSseEvent,
   isDownstreamCommitEvent,
@@ -24,7 +27,10 @@ import { forwardApi, readApiJson } from '../../src/lib/transport/api-kernel-clie
 import { normalizeRedaction } from '../../src/lib/redaction/policy.mjs'
 import { publishRedactionForTests } from '../../src/lib/redaction/runtime.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
+import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { classifyUpstreamResult } from '../../src/lib/pool/upstream-error-policy.mjs'
+import { mapUpstreamError } from '../../src/lib/core/errors.mjs'
+import { createAnthropicSseErrorRemapper } from '../../src/lib/protocol/stream-truncation.mjs'
 
 test('restoreUncommittedHop keeps a structured upstream code', () => {
   const restored = restoreUncommittedHop({
@@ -186,6 +192,51 @@ test('setup-token worker envelope is inference-only', () => {
   assert.match(String(out.headers['anthropic-beta'] || ''), /oauth-2025-04-20/)
 })
 
+test('native queue delegates ordinary headers to CC but keeps compatibility headers', () => {
+  const body = { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] }
+  const workerStatus = {
+    runtime_variant: 'crag-v2',
+    capabilities: ['generation_controls_v3', 'linux_tui_native_queue', 'message_threads_beta'],
+  }
+  const args = { body, exec: { workerStatus }, cliHop: true, cragPrint: true }
+  assert.equal(finalizeWorkerPayload(args).headers, undefined)
+  assert.equal(finalizeWorkerPayload(args).body.betas, undefined)
+  for (const overrides of [
+    { requestContext: { purpose: 'auto_mode_classifier', format: 'xml' } },
+    { repaired: true },
+    { body: { ...body, thread: { type: 'create' } } },
+    { exec: { workerStatus: { ...workerStatus, capabilities: ['generation_controls_v3'] } } },
+    { cragPrint: false },
+  ]) {
+    assert.ok(finalizeWorkerPayload({ ...args, ...overrides }).headers['anthropic-beta'])
+  }
+})
+
+test('a sampling-only repair keeps native header ownership; a thinking repair hands headers back', () => {
+  // The cli-hop retry passes `repaired: thinkingRepaired` (as the CRAG print branch does): a retry that
+  // only dropped sampling, or fixed cache_control / search, is not a thinking repair, so the native
+  // CRAG queue keeps owning the headers while the body still loses its sampling fields.
+  const body = {
+    model: 'claude-sonnet-4-6',
+    thinking: { type: 'adaptive' },
+    temperature: 0.7,
+    top_p: 0.9,
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const workerStatus = {
+    runtime_variant: 'crag-v2',
+    capabilities: ['generation_controls_v3', 'linux_tui_native_queue', 'message_threads_beta'],
+  }
+  const args = { body, exec: { workerStatus }, cliHop: true, cragPrint: true, dropSampling: true }
+  const samplingOnly = finalizeWorkerPayload({ ...args, repaired: false })
+  assert.equal(samplingOnly.headers, undefined)
+  assert.equal(Object.hasOwn(samplingOnly.body, 'temperature'), false)
+  assert.equal(Object.hasOwn(samplingOnly.body, 'top_p'), false)
+  const thinkingRepair = finalizeWorkerPayload({ ...args, repaired: true })
+  assert.ok(thinkingRepair.headers['anthropic-beta'])
+  assert.equal(Object.hasOwn(thinkingRepair.body, 'temperature'), false)
+})
+
 test('worker canonicalizes passthrough bodies before either kernel', () => {
   const body = {
     model: 'claude-sonnet-5',
@@ -213,7 +264,15 @@ test('worker canonicalizes passthrough bodies before either kernel', () => {
       cragPrint,
     })
     assert.equal(out.body.settings, undefined)
-    assert.deepEqual(out.body.output_config?.format, { type: 'json_schema', schema: { type: 'object' } })
+    // Only the CRAG boundary rectifier closes object schemas (a schema without
+    // `additionalProperties: false` is rejected upstream with a 400); the cli-node
+    // path keeps the converted schema as is.
+    assert.deepEqual(
+      out.body.output_config?.format,
+      cragPrint
+        ? { type: 'json_schema', schema: { type: 'object', additionalProperties: false } }
+        : { type: 'json_schema', schema: { type: 'object' } },
+    )
     assert.deepEqual(out.body.messages[0].content, [{ type: 'text', text: 'hello' }])
     assert.deepEqual(out.body.crag_prompt, cragPrint ? body.crag_prompt : undefined)
   }
@@ -301,6 +360,37 @@ test('setup-token cli-hop summarizes hidden thinking by default and keeps update
   })
   assert.equal(passed.body.thinking.display, 'updates')
   assert.ok(passed.body.betas.includes('thinking-display-updates-2026-08-18'))
+})
+
+test('CRAG aligns sampling after resolving explicit or default thinking', () => {
+  const exec = { workerStatus: { runtime_variant: 'crag-v2', capabilities: ['generation_controls_v3'] } }
+  const sampling = { temperature: 0.5, top_p: 0.9, top_k: 10 }
+  for (const [thinking, expectedType] of [
+    [undefined, 'adaptive'],
+    [{ type: 'adaptive' }, 'adaptive'],
+    [{ type: 'enabled', budget_tokens: 1024 }, 'enabled'],
+    [{ type: 'disabled' }, 'disabled'],
+  ]) {
+    const { body } = finalizeWorkerPayload({
+      body: {
+        model: thinking?.type === 'adaptive' || !thinking ? 'claude-opus-5-5' : 'claude-opus-4-8',
+        max_tokens: 2048,
+        messages: [{ role: 'user', content: 'hello' }],
+        thinking,
+        ...sampling,
+      },
+      exec,
+      cliHop: true,
+    })
+    assert.equal(body.thinking.type, expectedType)
+    if (expectedType === 'disabled') {
+      for (const [key, value] of Object.entries(sampling)) assert.equal(body[key], value)
+      continue
+    }
+    assert.equal(body.temperature, 1)
+    assert.equal(Object.hasOwn(body, 'top_p'), false)
+    assert.equal(Object.hasOwn(body, 'top_k'), false)
+  }
 })
 
 test('cli-hop appends inline-tools when a message carries a tool_definition', () => {
@@ -454,6 +544,204 @@ async function fixture(handler) {
 function writeData(res, event) {
   res.write(`data: ${JSON.stringify(event)}\n\n`)
 }
+
+const noClaudeAccount = { error: 'No signed-in Claude account found', code: 'NO_ACCOUNT' }
+
+for (const [status, stream] of [
+  [200, false],
+  [502, false],
+  [200, true],
+]) {
+  unixTest(`Claude slot login failure in HTTP ${status} JSON (stream=${stream}) is not a caller error`, async (t) => {
+    const fx = await fixture((_req, res) => {
+      res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(noClaudeAccount))
+    })
+    t.after(() => fx.close())
+    const lines = []
+    const result = await (stream ? streamGoWorker : callGoWorker)({
+      exec: fx.exec,
+      body: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] },
+      onEvent: (line) => lines.push(line),
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.status, 503)
+    assert.equal(result.body.error.code, 'slot_oauth_unavailable')
+    const policy = classifyUpstreamResult(result)
+    assert.equal(policy.action, 'continue')
+    assert.equal(policy.retrySameAccount, false)
+    assert.equal(policy.cooldownUntil, null)
+    const mapped = mapUpstreamError(result.status, result.body, result.headers)
+    assert.equal(mapped.body.error.code, 'pool_unavailable')
+    assert.doesNotMatch(JSON.stringify(mapped), /NO_ACCOUNT|No signed-in Claude account found|slot_oauth_unavailable/)
+    assert.deepEqual(lines, [])
+  })
+}
+
+for (const committed of [false, true]) {
+  unixTest(`Claude SSE login error stays private (committed=${committed})`, async (t) => {
+    const fx = await fixture((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      writeData(res, { type: 'message_start', message: { content: [] } })
+      if (committed)
+        writeData(res, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'partial' } })
+      res.write('event: error\n')
+      writeData(
+        res,
+        committed
+          ? {
+              type: 'error',
+              error: { type: 'api_error', message: `provider error: ${JSON.stringify(noClaudeAccount)}` },
+            }
+          : noClaudeAccount,
+      )
+      res.end()
+    })
+    t.after(() => fx.close())
+    const lines = []
+    const result = await streamGoWorker({
+      exec: fx.exec,
+      body: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] },
+      onEvent: (line) => lines.push(line),
+    })
+    assert.equal(result.committed, committed)
+    assert.equal(result.status, 503)
+    assert.equal(result.body.error.code, 'slot_oauth_unavailable')
+    assert.equal(classifyUpstreamResult(result).action, committed ? 'stop' : 'continue')
+    if (committed) {
+      assert.match(lines.join('\n'), /partial/)
+      const remapper = createAnthropicSseErrorRemapper()
+      assert.match(lines.map((line) => remapper.remapLine(line)).join('\n'), /pool_unavailable/)
+    } else assert.deepEqual(lines, [])
+    assert.doesNotMatch(lines.join('\n'), /NO_ACCOUNT|No signed-in Claude account found|slot_oauth_unavailable/)
+  })
+}
+
+unixTest('native handoff keeps flat slot login errors off the public stream', async (t) => {
+  const fx = await fixture((_req, res) => {
+    res.setHeader('content-type', 'text/event-stream')
+    res.write('event: error\n')
+    writeData(res, noClaudeAccount)
+    res.end()
+  })
+  t.after(() => fx.close())
+  fx.exec.workerStatus = { runtime_variant: 'crag-v2', capabilities: ['native_handoff_v1'] }
+  const lines = []
+  const body = { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] }
+  const result = await streamGoWorker({
+    exec: fx.exec,
+    managedCrag: true,
+    cragPrint: false,
+    envelope: { body, headers: {}, stream: true },
+    onEvent: (line) => lines.push(line),
+  })
+  assert.equal(result.nativeHandoff, true)
+  assert.equal(result.committed, false)
+  assert.equal(result.status, 503)
+  assert.equal(result.body.error.code, 'slot_oauth_unavailable')
+  assert.deepEqual(lines, [])
+})
+
+for (const eventType of ['response.completed', 'response.incomplete']) {
+  unixTest(`Codex delivers ${eventType} without any assistant deltas`, async (t) => {
+    const incomplete = eventType === 'response.incomplete'
+    const response = {
+      id: 'resp_test',
+      status: incomplete ? 'incomplete' : 'completed',
+      output: [],
+      ...(incomplete ? { incomplete_details: { reason: 'max_output_tokens' } } : {}),
+      usage: { input_tokens: 20000, output_tokens: 0 },
+    }
+    const events = [
+      { type: 'response.created', response: { id: response.id } },
+      { type: eventType, response },
+    ]
+    const fx = await fixture((req, res) => {
+      req.resume()
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      for (const event of events) writeData(res, event)
+      res.end()
+    })
+    t.after(() => fx.close())
+    fx.exec.vm.runtime.codex_kernel_socket = fx.exec.vm.runtime.worker_socket
+    const received = []
+    const result = await streamCodexKernel({
+      exec: fx.exec,
+      envelope: { body: { model: 'gpt-6.2-sol', input: [] } },
+      onEvent(line) {
+        if (line.startsWith('data:')) received.push(JSON.parse(line.slice(5)))
+      },
+    })
+    assert.deepEqual(received, events)
+    assert.equal(result.ok, true)
+    assert.equal(result.status, 200)
+    assert.equal(result.terminalState, incomplete ? 'incomplete' : 'verified')
+    assert.deepEqual(result.body, response)
+    assert.deepEqual(result.usage, response.usage)
+  })
+}
+
+unixTest('Codex EOF without a terminal event is a failure even with reported usage', async (t) => {
+  const fx = await fixture((req, res) => {
+    req.resume()
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    writeData(res, { type: 'response.in_progress', response: { usage: { input_tokens: 20000, output_tokens: 0 } } })
+    res.end()
+  })
+  t.after(() => fx.close())
+  fx.exec.vm.runtime.codex_kernel_socket = fx.exec.vm.runtime.worker_socket
+  const result = await streamCodexKernel({ exec: fx.exec, envelope: { body: { input: [] } } })
+  assert.equal(result.ok, false)
+  assert.equal(result.status, 502)
+  assert.equal(result.upstreamStatus, 200)
+  assert.equal(result.body.error.code, 'upstream_stream_incomplete')
+  assert.equal(result.usage.input_tokens, 20000)
+})
+
+unixTest('Codex EOF after visible output sends a failed event, not an implicit success', async (t) => {
+  const fx = await fixture((req, res) => {
+    req.resume()
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    writeData(res, { type: 'response.created', response: { id: 'resp_truncated' } })
+    writeData(res, { type: 'response.output_text.delta', delta: 'Partial' })
+    res.end()
+  })
+  t.after(() => fx.close())
+  fx.exec.vm.runtime.codex_kernel_socket = fx.exec.vm.runtime.worker_socket
+  const frames = []
+  const result = await streamCodexKernel({
+    exec: fx.exec,
+    envelope: { body: { input: [] } },
+    onEvent(line) {
+      if (line.startsWith('data:')) frames.push(JSON.parse(line.slice(5)))
+    },
+  })
+  assert.equal(result.ok, false)
+  assert.equal(result.committed, true)
+  assert.deepEqual(
+    frames.map((frame) => frame.type),
+    ['response.created', 'response.output_text.delta', 'response.failed'],
+  )
+  assert.equal(frames.at(-1).response.id, 'resp_truncated')
+  assert.equal(frames.at(-1).response.error.code, 'upstream_stream_incomplete')
+})
+
+unixTest('Codex response.failed before commitment keeps its provider error', async (t) => {
+  const error = { type: 'invalid_request_error', code: 'invalid_tool', message: 'Invalid tool', param: 'tools' }
+  const fx = await fixture((req, res) => {
+    req.resume()
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    writeData(res, { type: 'response.failed', response: { status: 'failed', error } })
+    res.end()
+  })
+  t.after(() => fx.close())
+  fx.exec.vm.runtime.codex_kernel_socket = fx.exec.vm.runtime.worker_socket
+  const result = await streamCodexKernel({ exec: fx.exec, envelope: { body: { input: [] } } })
+  assert.equal(result.ok, false)
+  assert.equal(result.committed, false)
+  assert.equal(result.status, 400)
+  assert.deepEqual(result.body.error, error)
+})
 
 function gate() {
   let release
@@ -1314,7 +1602,7 @@ unixTest('streamGoWorker keeps rate-limit trailers after message_stop', async ()
 })
 
 unixTest('streamGoWorker restores a streamed plan-limit error to 429 with a parsed reset', async () => {
-  // Kernel cli-hop: HTTP 200, then `event: error` (sub2api sseStreamErrorEventError).
+  // The CLI hop reports the failure as an SSE error after sending HTTP 200.
   const fx = await fixture((req, res) => {
     res.setHeader('content-type', 'text/event-stream')
     res.write('event: message_start\ndata: {"type":"message_start","message":{"content":[]}}\n\n')
@@ -1812,17 +2100,19 @@ unixTest('redaction 413 stops failover before any worker dispatch for call and s
         ? { input: 'fixture' }
         : { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'fixture' }] }
     let selections = 0
-    const runner = new FailoverRunner({
-      scheduler: {
-        async selectAndReserve() {
-          selections++
-          assert.equal(selections, 1, 'a local size error must not select another account')
-          return { ok: true, accountId: 'fixture', vmId: 'vm-fixture', release() {} }
-        },
-        markCooldown() {
-          assert.fail('a local size error must not cool down an account')
-        },
+    const scheduler = {
+      async selectAndReserve() {
+        selections++
+        assert.equal(selections, 1, 'a local size error must not select another account')
+        return { ok: true, accountId: 'fixture', vmId: 'vm-fixture', release() {} }
       },
+      markCooldown() {
+        assert.fail('a local size error must not cool down an account')
+      },
+    }
+    const runner = new FailoverRunner({
+      scheduler,
+      schedulerRuntime: createFailoverMockSchedulerRuntime({ scheduler }),
     })
     const result = await runner.run({
       requestId: `redaction-size-${call.name}`,
@@ -1857,16 +2147,34 @@ unixTest('invalid Messages are rejected before either kernel accepts a turn', as
   })
   t.after(() => fx.close())
   for (const runtime_variant of ['cli-node', 'crag-v2']) {
-    const exec = { ...fx.exec, workerStatus: { runtime_variant } }
+    const isCrag = runtime_variant === 'crag-v2'
+    const exec = {
+      ...fx.exec,
+      workerStatus: { runtime_variant, capabilities: isCrag ? ['generation_controls_v3'] : [] },
+    }
     for (const send of [callGoWorker, streamGoWorker]) {
       for (const prebuilt of [false, true]) {
-        for (const messages of [
-          [],
-          [{ role: 'user', content: ' \n\t' }],
-          [{ role: 'user', content: 42 }],
-          [{ role: 'user', content: [{ type: 'tool_result', content: 'result' }] }],
+        for (const fields of [
+          { messages: [] },
+          { messages: [{ role: 'user', content: ' \n\t' }] },
+          { messages: [{ role: 'user', content: 42 }] },
+          { messages: [{ role: 'user', content: [{ type: 'tool_result', content: 'result' }] }] },
+          {
+            messages: [
+              { role: 'assistant', content: [{ type: 'tool_use', id: 'call_bad', name: 'sample', input: [] }] },
+            ],
+          },
+          { tools: [{ type: 'function', name: 'sample', parameters: { type: 'object' } }] },
+          { tools: [{ name: 'sample', input_schema: { type: 'string' } }] },
+          {
+            tools: [
+              { name: 'sample', input_schema: { type: 'object', oneOf: [{ required: ['a'] }, { required: ['b'] }] } },
+            ],
+          },
+          { max_tokens: 3.5 },
+          ...(isCrag ? [{ tools: [{ type: 'web_search_20250305', name: 'web_search' }] }] : []),
         ]) {
-          const body = { model: 'claude-sonnet-5', messages }
+          const body = { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }], ...fields }
           const result = await send({ exec, ...(prebuilt ? { envelope: { body } } : { body }) })
           assert.equal(result.status, 400)
           assert.equal(result.body.error.code, 'invalid_kernel_request')
@@ -1913,10 +2221,12 @@ unixTest('kernel preparation isolates controls without rewriting tool continuati
     if (sent.body.crag_prompt) {
       assert.deepEqual(sent.body.crag_options, { effort: 'high' })
       assert.equal(sent.body.auto_compact_window, undefined)
+      assert.equal(Object.hasOwn(sent.body, 'diagnostics'), false)
     } else {
       assert.equal(sent.body.crag_model, undefined)
       assert.equal(sent.body.crag_options, undefined)
       assert.equal(sent.body.auto_compact_window, 200000)
+      assert.deepEqual(sent.body.diagnostics, { previous_message_id: null })
     }
     res.writeHead(409, { 'content-type': 'application/json' })
     res.end(
@@ -1939,11 +2249,705 @@ unixTest('kernel preparation isolates controls without rewriting tool continuati
         crag_prompt: { mode: 'append', text: 'caller instruction' },
         crag_options: { transport: 'print', effort: 'high' },
         auto_compact_window: 200000,
+        diagnostics: { previous_message_id: null },
         safeguards: { synthetic_extension: true },
       }
       const result = await callGoWorker({ exec, cliHop: true, ...(prebuilt ? { envelope: { body } } : { body }) })
       assert.equal(result.status, 409)
       assert.equal(result.transportError, false)
+    }
+  }
+})
+
+test('workerEnvelope falls back to body.crag_options.cache_ttl before routing default', async () => {
+  const exec = {
+    vmId: 'vm-crag',
+    vm: { id: 'vm-crag', dataplane: 'crag', crag_kernel_version: 'v2' },
+    workerStatus: {
+      runtime_variant: 'crag-v2',
+      capabilities: ['generation_controls_v3', 'linux_tui_native_queue'],
+    },
+  }
+  const routing = { compatibility: { cache_ttl: '1h' } }
+  const baseBody = {
+    model: 'claude-opus-4-6',
+    max_tokens: 128,
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+
+  const fromOptions = await workerEnvelope({
+    exec,
+    cliHop: true,
+    cragPrint: true,
+    routing,
+    cacheTtl: null,
+    body: { ...baseBody, crag_options: { cache_ttl: '5m' } },
+  })
+  assert.equal(fromOptions.envelope.cache_ttl, '5m')
+  assert.equal(fromOptions.envelope.body.cache_ttl, undefined)
+  assert.equal(fromOptions.envelope.body.crag_options?.cache_ttl, '5m')
+
+  const fromBody = await workerEnvelope({
+    exec,
+    cliHop: true,
+    cragPrint: true,
+    routing,
+    cacheTtl: null,
+    body: { ...baseBody, cache_ttl: '5m', crag_options: { cache_ttl: '1h' } },
+  })
+  assert.equal(fromBody.envelope.cache_ttl, '5m')
+
+  const fromRouting = await workerEnvelope({
+    exec,
+    cliHop: true,
+    cragPrint: true,
+    routing,
+    cacheTtl: null,
+    body: baseBody,
+  })
+  assert.equal(fromRouting.envelope.cache_ttl, '1h')
+})
+
+unixTest('streamGoWorker preserves refusal details when an empty response becomes an error', async () => {
+  const details = {
+    type: 'refusal',
+    category: 'reasoning_extraction',
+    explanation: 'Synthetic provider refusal explanation.',
+  }
+  const fx = await fixture((_req, res) => {
+    res.setHeader('content-type', 'text/event-stream')
+    writeData(res, { type: 'message_start', message: { type: 'message', role: 'assistant', content: [] } })
+    writeData(res, { type: 'message_delta', delta: { stop_reason: 'refusal', stop_details: details } })
+    writeData(res, { type: 'message_stop' })
+    writeData(res, {
+      type: 'error',
+      error: { type: 'api_error', message: 'native request completed without response content' },
+    })
+    res.end()
+  })
+  try {
+    const lines = []
+    const result = await streamGoWorker({
+      exec: fx.exec,
+      body: {
+        model: 'claude-sonnet-5',
+        stream: true,
+        messages: [{ role: 'user', content: 'synthetic classifier input' }],
+      },
+      onEvent: (line) => lines.push(line),
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.committed, false)
+    assert.equal(result.stopReason, 'refusal')
+    assert.deepEqual(result.stopDetails, details)
+    assert.equal(result.body.error.code, 'empty_response')
+    assert.deepEqual(lines, [])
+  } finally {
+    await fx.close()
+  }
+})
+
+unixTest('streamGoWorker and callGoWorker do not post cancel after terminal message delivery', async () => {
+  const cancels = []
+  const fx = await fixture(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    if (req.url === '/internal/v1/cancel') {
+      cancels.push(payload.request_id)
+      res.setHeader('content-type', 'application/json')
+      res.end('{"ok":true,"cancelled":true}')
+      return
+    }
+    if (payload.stream === false) {
+      res.setHeader('content-type', 'application/json')
+      res.end(
+        JSON.stringify({
+          id: 'msg_json_tool',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-sonnet-5',
+          content: [{ type: 'tool_use', id: 'toolu_json', name: 'lookup', input: { k: 'v' } }],
+          stop_reason: 'tool_use',
+          stop_sequence: null,
+          usage: { input_tokens: 5, output_tokens: 3 },
+        }),
+      )
+      return
+    }
+    res.setHeader('content-type', 'text/event-stream')
+    if (payload.gateway_policy?.native_handoff_v1) {
+      res.write(
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          type: 'kin_provider_result',
+          schema_version: 2,
+          run_id: 'run-1',
+          turn_id: 1,
+          attempt_id: 1,
+          message_id: 'msg_native_tool',
+          model: 'claude-sonnet-5',
+          http_status: 200,
+          provider_complete: true,
+          usage_complete: true,
+          handoff_complete: true,
+          response_valid: true,
+          stop_reason: 'tool_use',
+          stop_sequence: null,
+          usage: { input_tokens: 5, output_tokens: 3 },
+        })}\n\n`,
+      )
+      writeData(res, {
+        type: 'message_start',
+        message: { id: 'msg_native_tool', type: 'message', role: 'assistant', model: 'claude-sonnet-5', content: [] },
+      })
+      writeData(res, {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu_native', name: 'lookup', input: {} },
+      })
+      writeData(res, {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'input_json_delta', partial_json: '{"k":"v"}' },
+      })
+      writeData(res, { type: 'content_block_stop', index: 0 })
+      writeData(res, {
+        type: 'message_delta',
+        delta: { stop_reason: 'tool_use', stop_sequence: null },
+        usage: { output_tokens: 3 },
+      })
+      writeData(res, { type: 'message_stop' })
+      res.end()
+      return
+    }
+    writeData(res, {
+      type: 'message_start',
+      message: { id: 'msg_sse_tool', type: 'message', role: 'assistant', model: 'claude-sonnet-5', content: [] },
+    })
+    writeData(res, {
+      type: 'content_block_start',
+      index: 0,
+      content_block: { type: 'tool_use', id: 'toolu_sse', name: 'lookup', input: {} },
+    })
+    writeData(res, {
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'input_json_delta', partial_json: '{"k":"v"}' },
+    })
+    writeData(res, { type: 'content_block_stop', index: 0 })
+    writeData(res, {
+      type: 'message_delta',
+      delta: { stop_reason: 'tool_use', stop_sequence: null },
+      usage: { output_tokens: 3 },
+    })
+    writeData(res, { type: 'message_stop' })
+    res.end()
+  })
+  try {
+    for (const nativeHandoff of [false, true]) {
+      const controller = new AbortController()
+      const exec = nativeHandoff
+        ? {
+            ...fx.exec,
+            vm: {
+              ...fx.exec.vm,
+              runtime: {
+                ...fx.exec.vm?.runtime,
+                capabilities: ['native_handoff_v1', 'provider_result_v2'],
+              },
+            },
+          }
+        : fx.exec
+      const result = await streamGoWorker({
+        exec,
+        managedCrag: nativeHandoff,
+        body: { model: 'claude-sonnet-5', stream: true, messages: [{ role: 'user', content: 'use lookup' }] },
+        signal: controller.signal,
+        onEvent: (line) => {
+          if (String(line).includes('"message_stop"')) controller.abort()
+        },
+      })
+      assert.equal(result.ok, true)
+      assert.equal(result.body.stop_reason, 'tool_use')
+    }
+    const jsonController = new AbortController()
+    const jsonResult = await callGoWorker({
+      exec: fx.exec,
+      body: { model: 'claude-sonnet-5', stream: false, messages: [{ role: 'user', content: 'use lookup' }] },
+      signal: jsonController.signal,
+    })
+    jsonController.abort()
+    assert.equal(jsonResult.ok, true)
+    assert.equal(jsonResult.body.stop_reason, 'tool_use')
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.deepEqual(cancels, [])
+  } finally {
+    await fx.close()
+  }
+})
+
+unixTest(
+  'callGoWorker and streamGoWorker return per-hop hopRequestId and pass gatewayRequestId only as internal header (#1845)',
+  async (t) => {
+    const seen = []
+    const fx = await fixture(async (req, res) => {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      const envelope = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      seen.push({
+        gatewayHeader: req.headers['x-gateway-request-id'] || null,
+        requestId: envelope.request_id,
+        envelopeHeaders: envelope.headers || null,
+        bodyKeys: Object.keys(envelope.body || {}),
+      })
+      if (seen.length === 3) {
+        res.writeHead(409, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'partial_provider_output_nonretryable',
+              message: 'interrupted',
+              details: { prior_reason: 'client_cancelled', retry_after_sec: 20 },
+            },
+          }),
+        )
+        return
+      }
+      if (envelope.stream) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        writeData(res, {
+          type: 'message_start',
+          message: { id: 'msg_hop', type: 'message', role: 'assistant', model: 'claude-sonnet-5', content: [] },
+        })
+        writeData(res, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+        writeData(res, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } })
+        writeData(res, { type: 'content_block_stop', index: 0 })
+        writeData(res, { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } })
+        writeData(res, { type: 'message_stop' })
+        res.end()
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'x-terminal-state': 'verified' })
+      res.end(
+        JSON.stringify({
+          type: 'message',
+          id: 'msg_hop_json',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'ok' }],
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1 },
+        }),
+      )
+    })
+    t.after(() => fx.close())
+
+    const gatewayRequestId = 'gw-req-1845-test'
+    const r1 = await callGoWorker({
+      exec: fx.exec,
+      body: { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] },
+      gatewayRequestId,
+    })
+    const r2 = await streamGoWorker({
+      exec: fx.exec,
+      envelope: {
+        body: { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] },
+        headers: { 'x-gateway-request-id': 'forged-in-envelope', 'x-app': 'cli' },
+        stream: true,
+      },
+      gatewayRequestId,
+    })
+    const r3 = await callGoWorker({
+      exec: fx.exec,
+      body: { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] },
+      gatewayRequestId,
+    })
+
+    assert.equal(r1.ok, true)
+    assert.equal(r2.ok, true)
+    assert.equal(r3.ok, false)
+    assert.equal(r3.status, 409)
+    assert.equal(seen.length, 3)
+
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    for (const [idx, res] of [r1, r2, r3].entries()) {
+      assert.match(res.hopRequestId, uuidRe)
+      assert.equal(res.hopRequestId, seen[idx].requestId)
+      assert.equal(seen[idx].gatewayHeader, gatewayRequestId)
+      assert.equal(seen[idx].bodyKeys.includes('gateway_request_id'), false)
+      assert.equal(seen[idx].envelopeHeaders?.['x-gateway-request-id'], undefined)
+    }
+    assert.equal(new Set([r1.hopRequestId, r2.hopRequestId, r3.hopRequestId]).size, 3)
+  },
+)
+
+test('V4: CRAG V4 happy-path and repaired retries never forward spoofed caller headers unless verified officialTraffic', async () => {
+  const exec = {
+    vmId: 'vm-v4',
+    homeDir: '/tmp/vm-v4-nonexistent',
+    vm: { id: 'vm-v4', dataplane: 'crag', crag_kernel_version: 'v2', claude: {} },
+    workerStatus: {
+      runtime_variant: 'crag-v2',
+      capabilities: ['generation_controls_v3', 'headless_claude_bridge_v1', 'native_handoff_v1'],
+    },
+  }
+  const spoofedHeaders = {
+    'user-agent': 'claude-cli/9.9.9 (external, local-agent)',
+    'x-app': 'cli-bg',
+    'x-client-request-id': 'spoof-req-1',
+    'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111',
+    'x-claude-code-request-class': 'subagent',
+    'anthropic-beta': 'structured-outputs-2025-11-13,evil-beta-2026',
+  }
+  const baseBody = {
+    model: 'claude-sonnet-5-5',
+    max_tokens: 1024,
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+
+  // 1. Happy path (nativeOwnsHeaders === true) with officialTraffic=false -> envelope.headers is omitted completely
+  const happySpoof = await workerEnvelope({
+    body: baseBody,
+    reqHeaders: spoofedHeaders,
+    exec,
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: false,
+    officialPassthrough: false,
+  })
+  assert.equal(happySpoof.envelope.headers, undefined)
+
+  // 2. Happy path when officialTraffic omitted -> fails closed (envelope.headers is undefined)
+  const happyDefault = await workerEnvelope({
+    body: baseBody,
+    reqHeaders: spoofedHeaders,
+    exec,
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+  })
+  assert.equal(happyDefault.envelope.headers, undefined)
+
+  // 3. Repaired retry (nativeOwnsHeaders === false) with officialTraffic=false -> never leaks spoofed UA/x-app/x-claude-code-*/beta
+  const repairedSpoof = prepareWorkerPayload({
+    body: baseBody,
+    reqHeaders: spoofedHeaders,
+    exec,
+    routing: {},
+    cliHop: true,
+    cragPrint: true,
+    repaired: true,
+    officialTraffic: false,
+    officialPassthrough: false,
+  })
+  assert.notEqual(repairedSpoof.headers['user-agent'], spoofedHeaders['user-agent'])
+  assert.notEqual(repairedSpoof.headers['x-app'], 'cli-bg')
+  assert.equal(repairedSpoof.headers['x-client-request-id'], undefined)
+  assert.equal(repairedSpoof.headers['x-claude-code-session-id'], undefined)
+  assert.equal(repairedSpoof.headers['x-claude-code-request-class'], undefined)
+  assert.doesNotMatch(String(repairedSpoof.headers['anthropic-beta'] || ''), /structured-outputs-2025-11-13|evil-beta/)
+
+  // 4. Verified officialTraffic=true -> forwards allowlisted caller trace headers cleanly through workerEnvelope
+  const verifiedOfficial = await workerEnvelope({
+    body: baseBody,
+    reqHeaders: {
+      'user-agent': 'claude-cli/2.1.321 (external, cli-bg)',
+      'x-app': 'cli-bg',
+      'x-client-request-id': 'creq-ok',
+      'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111',
+      authorization: 'Bearer secret',
+    },
+    exec,
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: true,
+    officialPassthrough: true,
+  })
+  assert.deepEqual(verifiedOfficial.envelope.headers, {
+    'user-agent': 'claude-cli/2.1.321 (external, cli-bg)',
+    'x-app': 'cli-bg',
+    'x-client-request-id': 'creq-ok',
+    'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111',
+  })
+
+  // Slot-switched hop purifies x-claude-code-session-id, parent-session-id, prompt-id, and client-request-id
+  const purifiedOfficial = await workerEnvelope({
+    body: {
+      model: 'claude-sonnet-5-5',
+      max_tokens: 256,
+      messages: [{ role: 'user', content: 'continue after failover' }],
+    },
+    reqHeaders: {
+      'user-agent': 'claude-cli/2.1.321 (external, cli-bg)',
+      'x-app': 'cli-bg',
+      'x-client-request-id': 'creq-old-slot1',
+      'x-claude-code-prompt-id': 'prompt-old-slot1',
+      'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111',
+      'x-claude-code-parent-session-id': '22222222-2222-4222-8222-222222222222',
+    },
+    exec,
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: true,
+    officialPassthrough: true,
+    outboundSessionId: '99999999-9999-4999-8999-999999999999',
+    slotSwitched: true,
+    sessionPurified: true,
+  })
+  assert.equal(purifiedOfficial.envelope.headers['x-claude-code-session-id'], '99999999-9999-4999-8999-999999999999')
+  assert.notEqual(
+    purifiedOfficial.envelope.headers['x-claude-code-parent-session-id'],
+    '22222222-2222-4222-8222-222222222222',
+  )
+  assert.notEqual(purifiedOfficial.envelope.headers['x-claude-code-prompt-id'], 'prompt-old-slot1')
+  assert.notEqual(purifiedOfficial.envelope.headers['x-client-request-id'], 'creq-old-slot1')
+})
+
+test('slot machine_profile isolates x-claude-code-session-id, respects strictPassthrough boundary, avoids M3 double-derive, and gates /internal/v1/slot/reset', async () => {
+  const { deriveSlotMachineProfile, ensureVmSlotMachineProfile } = await import(
+    '../../src/lib/identity/slot-machine-profile.mjs'
+  )
+  const { deriveAccountSlotSessionId } = await import('../../src/lib/identity/tool-id-mapping.mjs')
+  const { resetSlotSessionState } = await import('../../src/lib/protocol/issued-tool-replay.mjs')
+  const { notifyRustKernelSlotReset } = await import('../../src/lib/transport/rust-kernel-client.mjs')
+
+  const vmA = {
+    id: 'vm-slot-a',
+    dataplane: 'crag',
+    crag_kernel_version: 'v2',
+    claude: { account_uuid: 'acct-a', email: 'a@example.com' },
+  }
+  const vmB = {
+    id: 'vm-slot-b',
+    dataplane: 'crag',
+    crag_kernel_version: 'v2',
+    claude: { account_uuid: 'acct-b', email: 'b@example.com' },
+  }
+  ensureVmSlotMachineProfile(vmA, { accountUuid: 'acct-a', email: 'a@example.com' })
+  ensureVmSlotMachineProfile(vmB, { accountUuid: 'acct-b', email: 'b@example.com' })
+
+  const callerSession = '11111111-1111-4111-8111-111111111111'
+  const parentSession = '22222222-2222-4222-8222-222222222222'
+  const reqHeaders = {
+    'user-agent': 'claude-cli/2.1.321 (external, cli)',
+    'x-app': 'cli',
+    'x-client-request-id': 'creq-keep-under-strict',
+    'x-claude-code-prompt-id': 'prompt-keep-under-strict',
+    'x-claude-code-session-id': callerSession,
+    'x-claude-code-parent-session-id': parentSession,
+  }
+  const baseBody = {
+    model: 'claude-sonnet-5-5',
+    max_tokens: 256,
+    messages: [{ role: 'user', content: 'hello' }],
+  }
+  const makeExec = (vm) => ({
+    vmId: vm.id,
+    homeDir: `/tmp/${vm.id}-nonexistent`,
+    vm,
+    workerStatus: {
+      runtime_variant: 'crag-v2',
+      capabilities: ['generation_controls_v3', 'headless_claude_bridge_v1', 'slot_machine_profile_v1'],
+    },
+  })
+
+  const envA1 = await workerEnvelope({
+    body: baseBody,
+    reqHeaders,
+    exec: makeExec(vmA),
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: true,
+    officialPassthrough: false,
+  })
+  const envB1 = await workerEnvelope({
+    body: baseBody,
+    reqHeaders,
+    exec: makeExec(vmB),
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: true,
+    officialPassthrough: false,
+  })
+  const sidA1 = envA1.envelope.headers['x-claude-code-session-id']
+  const pidA1 = envA1.envelope.headers['x-claude-code-parent-session-id']
+  const sidB1 = envB1.envelope.headers['x-claude-code-session-id']
+  assert.notEqual(sidA1, callerSession)
+  assert.notEqual(pidA1, parentSession)
+  assert.notEqual(sidA1, sidB1)
+
+  // strictPassthrough: true MUST bypass session derivation and purifyCragCallerHeaders completely
+  const strictEnv = await workerEnvelope({
+    body: baseBody,
+    reqHeaders,
+    exec: makeExec(vmA),
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    strictPassthrough: true,
+    officialTraffic: true,
+    officialPassthrough: true,
+    slotSwitched: true,
+    sessionPurified: true,
+    outboundSessionId: '99999999-9999-4999-8999-999999999999',
+  })
+  assert.equal(strictEnv.envelope.headers['x-claude-code-session-id'], callerSession)
+  assert.equal(strictEnv.envelope.headers['x-claude-code-parent-session-id'], parentSession)
+  assert.equal(strictEnv.envelope.headers['x-claude-code-prompt-id'], 'prompt-keep-under-strict')
+  assert.equal(strictEnv.envelope.headers['x-client-request-id'], 'creq-keep-under-strict')
+
+  // resetSlotSessionState rotates derived session ID
+  resetSlotSessionState({ sessionId: callerSession })
+  const envA2 = await workerEnvelope({
+    body: baseBody,
+    reqHeaders,
+    exec: makeExec(vmA),
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: true,
+    officialPassthrough: false,
+  })
+  assert.notEqual(envA2.envelope.headers['x-claude-code-session-id'], sidA1)
+
+  // purifyCragCallerHeaders preserves sibling parent correlation across distinct outboundSessionId
+  const p1 = purifyCragCallerHeaders(
+    { 'x-claude-code-session-id': callerSession, 'x-claude-code-parent-session-id': parentSession },
+    {
+      outboundSessionId: 'aaaa1111-1111-4111-8111-111111111111',
+      slotSwitched: true,
+      accountId: 'acct-b',
+      vmId: 'vm-b',
+    },
+  )
+  const p2 = purifyCragCallerHeaders(
+    { 'x-claude-code-session-id': callerSession, 'x-claude-code-parent-session-id': parentSession },
+    {
+      outboundSessionId: 'bbbb2222-2222-4222-8222-222222222222',
+      slotSwitched: true,
+      accountId: 'acct-b',
+      vmId: 'vm-b',
+    },
+  )
+  assert.equal(p1['x-claude-code-parent-session-id'], p2['x-claude-code-parent-session-id'])
+
+  // M3: CLI hop derives x-claude-code-session-id ONCE so header === body metadata.user_id.session_id
+  const profile = deriveSlotMachineProfile({
+    accountUuid: 'acct-m3-single-derive-1',
+    email: 'm3@example.com',
+    osFamily: 'darwin',
+    pepper: 'test-pepper-m3',
+  })
+  const vmM3 = {
+    id: 'vm-m3-cli-hop',
+    dataplane: 'wrap',
+    claude: { account_uuid: 'acct-m3-single-derive-1' },
+    machine_profile: profile,
+  }
+  const expectedD1 = deriveAccountSlotSessionId({
+    sessionIdSeed: profile.session_id_seed,
+    clientSessionId: callerSession,
+    vmId: vmM3.id,
+    slotEpoch: 0,
+  })
+  const preparedM3 = prepareWorkerPayload({
+    body: {
+      model: 'claude-sonnet-4-6',
+      max_tokens: 128,
+      metadata: {
+        user_id: JSON.stringify({
+          device_id: profile.device_id,
+          account_uuid: 'acct-m3-single-derive-1',
+          session_id: expectedD1,
+        }),
+      },
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    reqHeaders: {
+      'user-agent': 'claude-cli/2.1.321 (external, cli)',
+      'x-app': 'cli',
+      'x-claude-code-session-id': callerSession,
+    },
+    exec: { vmId: vmM3.id, homeDir: '/tmp/vm-m3-nonexistent', vm: vmM3 },
+    identity: {
+      deviceId: profile.device_id,
+      machineId: profile.machine_id,
+      callerSessionId: expectedD1,
+      fingerprint: { locale: 'en_US.UTF-8' },
+    },
+    routing: {},
+    cliHop: true,
+    cragPrint: false,
+    officialTraffic: true,
+    slotEpoch: 0,
+  })
+  assert.equal(preparedM3.headers['x-claude-code-session-id'], expectedD1)
+  assert.equal(JSON.parse(preparedM3.gated.metadata.user_id).session_id, expectedD1)
+
+  // Capability gate on notifyRustKernelSlotReset (Unix socket only)
+  if (process.platform !== 'win32') {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-reset-cap-'))
+    try {
+      const sock = path.join(tmp, 'kernel.sock')
+      const tok = path.join(tmp, 'internal.token')
+      fs.writeFileSync(tok, 'reset-tok\n')
+      let advertiseCap = false
+      const resetBodies = []
+      const srv = http.createServer(async (req, res) => {
+        if (req.url === '/internal/health') {
+          res.setHeader('content-type', 'application/json')
+          res.end(
+            JSON.stringify({
+              ok: true,
+              engine: 'rust',
+              ready_slots: 1,
+              capabilities: advertiseCap ? ['slot_machine_profile_v1'] : ['headless_claude_bridge_v1'],
+            }),
+          )
+          return
+        }
+        if (req.url === '/internal/v1/slot/reset') {
+          const chunks = []
+          for await (const c of req) chunks.push(c)
+          resetBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+          res.setHeader('content-type', 'application/json')
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+        res.statusCode = 404
+        res.end()
+      })
+      await new Promise((resolve) => srv.listen(sock, resolve))
+      try {
+        const resetExec = {
+          vmId: 'vm-reset-1',
+          vm: { id: 'vm-reset-1', runtime: { kernel_socket: sock, worker_token_file: tok, worker_run_dir: tmp } },
+        }
+        const skipped = await notifyRustKernelSlotReset(resetExec, { sessionId: 'sess-1', wipeDisk: false })
+        assert.equal(skipped.skipped, true)
+        assert.equal(skipped.reason, 'capability_missing')
+        advertiseCap = true
+        const sent = await notifyRustKernelSlotReset(resetExec, { sessionId: 'sess-1', wipeDisk: false })
+        assert.equal(sent.ok, true)
+        assert.deepEqual(resetBodies, [{ session_id: 'sess-1', wipe_disk: false }])
+      } finally {
+        await new Promise((resolve) => srv.close(resolve))
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
     }
   }
 })

@@ -4,6 +4,7 @@ import {
   credEndpointOf,
   defaultImportKind,
   defaultImportMethod,
+  IMPORT_KINDS,
   importMethodsFor,
   importSurfaceFor,
   importTypeFor,
@@ -11,24 +12,34 @@ import {
   resolveImportMethod,
 } from '@/lib/cred-type'
 
-describe('setup-token import defaults', () => {
-  it('defaults the panel to Setup Token + Cookie', () => {
-    expect(defaultImportKind()).toBe('setup-token')
-    expect(defaultImportMethod('setup-token')).toBe('session')
+describe('credential import defaults', () => {
+  it('shows OAuth first and defaults to native Claude Code', () => {
+    expect(IMPORT_KINDS.map(({ id }) => id)).toEqual([
+      'oauth',
+      'setup-token',
+      'apikey',
+    ])
+    expect(defaultImportKind()).toBe('oauth')
+    expect(defaultImportMethod('oauth')).toBe('cc')
+  })
+
+  it('defaults Setup Token to auth-link while keeping Cookie available', () => {
+    expect(defaultImportMethod('setup-token')).toBe('link')
     expect(importTypeFor('setup-token')).toBe('setup-token')
     expect(oauthFlavorFor('setup-token', 'link')).toBe('setup_token')
   })
 
-  it('offers Cookie and auth-link for setup-token, not Claude Code', () => {
+  it('offers auth-link and Cookie for setup-token, not Claude Code', () => {
     expect(importMethodsFor('setup-token').map((m) => m.id)).toEqual([
       'link',
       'session',
     ])
-    expect(resolveImportMethod('setup-token', 'cc')).toBe('session')
+    expect(resolveImportMethod('setup-token', 'cc')).toBe('link')
     expect(resolveImportMethod('setup-token', 'link')).toBe('link')
+    expect(resolveImportMethod('setup-token', 'session')).toBe('session')
   })
 
-  it('keeps OAuth Cookie / link / Claude Code as a secondary kind', () => {
+  it('keeps authorization link and Cookie as OAuth alternatives', () => {
     expect(importMethodsFor('oauth').map((m) => m.id)).toEqual([
       'cc',
       'link',

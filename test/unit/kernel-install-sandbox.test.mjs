@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import {
   inspectContainerOutcome,
+  cragDockerAppArmorProfile,
+  cragDockerSandboxArgs,
   nativeSlotSandboxNeedsRecreate,
   suspendVmRuntimeRestart,
 } from '../../src/lib/vm/vm-runtime.mjs'
@@ -71,7 +73,8 @@ test('later native manual start upgrades a default or unconfined container but k
   })
   assert.equal(
     nativeSlotSandboxNeedsRecreate(unrestricted.container, native, {}, { userNamespaceRestricted: true }),
-    false,
+    true,
+    'unconfined still enters Ubuntu unprivileged_userns confinement',
   )
   assert.equal(
     nativeSlotSandboxNeedsRecreate(null, native),
@@ -124,4 +127,104 @@ test('policy suspension is idempotent and refuses uncertain Docker state rather 
     assert.equal(result.ok, expected)
     if (!expected) assert.equal(result.code, 'kernel_restart_policy_failed')
   }
+})
+
+test('named userns profile is stable and ordinary AppArmor hosts retain their sandbox', () => {
+  assert.equal(
+    cragDockerAppArmorProfile({ userNamespaceRestricted: true, appArmorEnabled: true }),
+    'vm2api-crag-docker',
+  )
+  assert.equal(cragDockerAppArmorProfile({ userNamespaceRestricted: false, appArmorEnabled: true }), 'unconfined')
+  assert.equal(cragDockerAppArmorProfile({ userNamespaceRestricted: false, appArmorEnabled: false }), null)
+  const secured = inspectContainerOutcome('kin-13', {
+    run: () => ({
+      ok: true,
+      stdout: output(['no-new-privileges', `seccomp=${JSON.stringify(profile)}`, 'apparmor=vm2api-crag-docker']),
+    }),
+  })
+  assert.equal(nativeSlotSandboxNeedsRecreate(secured.container, native, {}, { userNamespaceRestricted: true }), false)
+})
+
+test('profile selection reads the Ubuntu host restriction sysctl', (t) => {
+  const original = fs.readFileSync
+  const reads = []
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    reads.push(String(file))
+    if (file === '/proc/sys/kernel/apparmor_restrict_unprivileged_userns') return '1\n'
+    return original(file, ...args)
+  })
+  assert.equal(cragDockerAppArmorProfile(), 'vm2api-crag-docker')
+  assert.deepEqual(reads, ['/proc/sys/kernel/apparmor_restrict_unprivileged_userns'])
+})
+
+test('crag-v2-seccomp.json keeps 0x10020000 and allows 0x50020000 NetNS+MountNS unshare plus lo/inotify/mount syscalls', () => {
+  const unshareRules = profile.syscalls.filter((r) => Array.isArray(r.names) && r.names.includes('unshare'))
+  const hasLegacyMountNs = unshareRules.some(
+    (r) =>
+      r.action === 'SCMP_ACT_ALLOW' &&
+      Array.isArray(r.args) &&
+      r.args.some((a) => a.index === 0 && a.value === 268566528 && a.op === 'SCMP_CMP_EQ'),
+  )
+  const hasNetMountNs = unshareRules.some(
+    (r) =>
+      r.action === 'SCMP_ACT_ALLOW' &&
+      Array.isArray(r.args) &&
+      r.args.some((a) => a.index === 0 && a.value === 1342308352 && a.op === 'SCMP_CMP_EQ'),
+  )
+  assert.equal(hasLegacyMountNs, true, 'existing unshare(0x10020000) rule must stay intact')
+  assert.equal(hasNetMountNs, true, 'new unshare(0x50020000 = CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWNET) rule required')
+
+  const hasSyscallAllow = (name) =>
+    profile.syscalls.some((r) => Array.isArray(r.names) && r.names.includes(name) && r.action === 'SCMP_ACT_ALLOW')
+  assert.equal(hasSyscallAllow('ioctl'), true)
+  assert.equal(hasSyscallAllow('inotify_init1'), true)
+  assert.equal(hasSyscallAllow('inotify_add_watch'), true)
+  const allowsAfInetSocket = profile.syscalls.some(
+    (r) =>
+      Array.isArray(r.names) &&
+      r.names.includes('socket') &&
+      r.action === 'SCMP_ACT_ALLOW' &&
+      Array.isArray(r.args) &&
+      r.args.some(
+        (a) => a.index === 0 && ((a.op === 'SCMP_CMP_LT' && a.value > 2) || (a.op === 'SCMP_CMP_EQ' && a.value === 2)),
+      ),
+  )
+  assert.equal(allowsAfInetSocket, true, 'socket(AF_INET, ...) required for private lo activation')
+
+  const mountFlags = new Set(
+    profile.syscalls
+      .filter((r) => Array.isArray(r.names) && r.names.includes('mount') && r.action === 'SCMP_ACT_ALLOW')
+      .flatMap((r) =>
+        Array.isArray(r.args) ? r.args.filter((a) => a.index === 3 && a.op === 'SCMP_CMP_EQ').map((a) => a.value) : [],
+      ),
+  )
+  assert.equal(mountFlags.has(278528), true, 'MS_REC|MS_PRIVATE required')
+  assert.equal(mountFlags.has(4096), true, 'MS_BIND required')
+  assert.equal(mountFlags.has(4129), true, 'MS_BIND|MS_REMOUNT|MS_RDONLY required')
+
+  // Default CRAG v2 native_multisession keeps crag-v2-seccomp.json even on V4 custom-os so unshare(0x50020000) is permitted;
+  // explicit co_located_256m opt-out drops seccomp override on V4 custom-os.
+  const multiVm = {
+    ...native,
+    kernel: 'debian-13',
+    capabilities: ['headless_claude_bridge_v1', 'generation_controls_v3'],
+  }
+  const args = cragDockerSandboxArgs(
+    multiVm,
+    {},
+    { runtimeMode: 'custom-os', appArmorEnabled: false, userNamespaceRestricted: false },
+  )
+  assert.equal(
+    args.some((a) => a.startsWith('seccomp=')),
+    true,
+  )
+  const coLocatedArgs = cragDockerSandboxArgs(
+    { ...multiVm, shm_profile: 'co_located_256m' },
+    {},
+    { runtimeMode: 'custom-os', appArmorEnabled: false, userNamespaceRestricted: false },
+  )
+  assert.equal(
+    coLocatedArgs.some((a) => a.startsWith('seccomp=')),
+    false,
+  )
 })

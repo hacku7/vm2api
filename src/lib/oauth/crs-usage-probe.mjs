@@ -5,7 +5,7 @@
 import { isCrsMock } from '../transport/crs-mock.mjs'
 import { callGoWorker, callWorkerGet } from '../transport/go-worker-client.mjs'
 import { runSlotOauth } from '../transport/slot-oauth.mjs'
-import { tierFromOauthProfile } from './official-cc-stats.mjs'
+import { flattenOauthIdentity, oauthSubscriptionFromProfile } from './oauth-identity.mjs'
 import {
   compareUsageInterpretations,
   fableScopeText,
@@ -19,7 +19,7 @@ import {
 export const FABLE_TIER_MODELS = Object.freeze(['claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5'])
 export const FABLE_PROBE_MODEL = FABLE_TIER_MODELS[0]
 export const OAUTH_USAGE_PATH = '/api/oauth/usage'
-/** sub2api Extra / Messages 响应头被动采样，不打 GET /api/oauth/usage。 */
+/** 从 Messages 响应头被动采样用量，不发送 GET /api/oauth/usage 请求。 */
 export const PASSIVE_HEADER_SOURCE = 'messages-headers'
 
 export function probeFromPassiveHeaders(unified = {}, nowIso = new Date().toISOString()) {
@@ -400,11 +400,14 @@ export async function probeVmUsage({
       probed_at: new Date().toISOString(),
     }
   }
+  const profileStartedAt = Date.now()
   const [usageRes, profileRes] = await Promise.all([
     usageGet(exec, '/internal/oauth/usage', { timeoutMs }),
     slotOauth(exec, 'profile', { timeoutMs }),
   ])
-  const profileTier = profileRes?.ok ? tierFromOauthProfile(profileRes.body) : null
+  const profileIdentity = profileRes?.ok ? flattenOauthIdentity(profileRes.body) : null
+  const subscription = profileRes?.ok ? oauthSubscriptionFromProfile(profileRes.body, profileStartedAt) : null
+  const profileTier = subscription?.subscription_type || null
   const usageRateLimited =
     usageRes.status === 429 ||
     isOfficialUsageRateLimited({
@@ -466,6 +469,13 @@ export async function probeVmUsage({
     usage_status: usageRes.status,
     account_tier: profileTier,
     account_tier_source: profileTier ? 'profile' : null,
+    subscription_type: profileTier,
+    rate_limit_tier: subscription?.rate_limit_tier || null,
+    subscription_profile: subscription,
+    email: profileIdentity?.email || null,
+    account_uuid: profileIdentity?.account_uuid || null,
+    org_uuid: profileIdentity?.org_uuid || null,
+    subscription_error: profileRes?.ok ? null : profileRes?.body?.error?.code || `http_${profileRes?.status || 0}`,
     profile_error: profileRes?.ok ? null : profileRes?.body?.error?.code || 'profile_unavailable',
     limits_present: usageRes.ok ? isCompleteOAuthUsage(rawBody, parsed) : false,
     usage_scope_missing: usageMissingScope,

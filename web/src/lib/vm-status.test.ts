@@ -17,8 +17,11 @@ import {
   proxyNamedLabel,
   restrictionCopy,
   scheduleStateLabel,
+  vmRequestingCount,
   vmCircuit,
   vmCircuitTitle,
+  vmFailedAt,
+  vmRunning,
 } from './vm-status'
 
 function liveVm(over: Partial<Vm> = {}): Vm {
@@ -344,6 +347,67 @@ describe('claudeTier follows OAuth subscription metadata', () => {
     })
   })
 
+  it.each([
+    ['team_program_premium', 'Team Premium'],
+    ['team_premium', 'Team Premium'],
+    ['team_standard', 'Team Standard'],
+    [null, 'Team'],
+  ])('shows the verified seat %s as %s', (seat, label) => {
+    expect(
+      claudeTier(
+        liveVm({
+          subscription_type: 'pro',
+          account_tier: 'pro',
+          account_tier_source: 'profile',
+          verified_subscription: {
+            subscription_type: 'team',
+            rate_limit_tier: 'default_claude_max_5x',
+            seat_tier: seat,
+          },
+        })
+      )
+    ).toMatchObject({ key: 'team', label })
+  })
+
+  describe('Team seat tone', () => {
+    const teamVm = (seat: string | null) =>
+      liveVm({
+        subscription_type: 'team',
+        verified_subscription: {
+          subscription_type: 'team',
+          rate_limit_tier: 'default_raven',
+          seat_tier: seat,
+        },
+      })
+
+    it('colours Team Standard like Pro and Team Premium like Max', () => {
+      const pro = tierVisual(liveVm({ subscription_type: 'pro' }))
+      const max = tierVisual(liveVm({ subscription_type: 'max' }))
+      const standard = tierVisual(teamVm('team_standard'))
+      const premium = tierVisual(teamVm('team_premium'))
+      expect(standard).toMatchObject({
+        key: 'team',
+        label: 'Team Standard',
+        badge: pro.badge,
+        row: pro.row,
+      })
+      expect(premium).toMatchObject({
+        key: 'team',
+        label: 'Team Premium',
+        badge: max.badge,
+        row: max.row,
+      })
+    })
+
+    it('keeps a Team without a verified seat neutral instead of guessing', () => {
+      expect(tierVisual(teamVm(null))).toMatchObject({
+        key: 'team',
+        label: 'Team',
+        badge: 'bg-muted text-muted-foreground',
+      })
+    })
+  })
+
   it('supports team, enterprise and free without guessing from Fable', () => {
     for (const [subscription_type, label] of [
       ['team', 'Team'],
@@ -515,6 +579,26 @@ describe('fleetGroup splits 受限 from 在池 and 关闭调用', () => {
     })
     expect(fleetGroup(fallback7d)).toBe('pool')
   })
+
+  it('paints a spent kernel-recovery budget as a red restriction, not quota', () => {
+    const vm = liveVm({
+      schedulable: true,
+      schedule_state: 'restricted',
+      restriction_reason: 'kernel_faulted',
+      restriction_text: '内核故障',
+      availability: { key: 'ok', usable: true, text: '可用' },
+    })
+    expect(poolStatus(vm)).toMatchObject({
+      key: 'kernel_fault',
+      text: '内核故障',
+      cls: 'bad',
+    })
+    expect(fleetGroup(vm)).toBe('restricted')
+    expect(scheduleStateLabel(vm)).toBe('受限')
+    expect(restrictionCopy(vm)).toBe('内核故障')
+    // 与额度限制区分：不是让人等窗口，而是叫人去诊断。
+    expect(poolStatus(vm).cls).not.toBe('warn')
+  })
 })
 
 describe('unit circuit', () => {
@@ -544,7 +628,7 @@ describe('unit circuit', () => {
     })
     expect(vmCircuit(vm, now)).toMatchObject({ state: 'open', left: 12_000 })
     expect(vmCircuitTitle(vm, now)).toBe(
-      '熔断中 · 连续 3/3 次 5xx · 12s 后放行探测'
+      '熔断中 · 连续 3/3 次 400/403/5xx · 12s 后放行探测'
     )
     expect(
       poolStatus({
@@ -863,5 +947,143 @@ describe('four-state schedule model (backend resolveSlotState)', () => {
       text: '熔断中',
       cls: 'bad',
     })
+  })
+})
+
+describe('vmRequestingCount', () => {
+  it('sums inflight on sessions the VM is actually using', () => {
+    expect(
+      vmRequestingCount({
+        inflight: 0,
+        seat_sessions: [
+          { index: 0, session_id: 'a', state: 'active', inflight: 1 },
+          { index: 1, session_id: 'b', state: 'active', inflight: 2 },
+          { index: 2, session_id: 'c', state: 'held', inflight: 0 },
+          { index: 3, session_id: 'd', state: 'idle', inflight: 0 },
+        ],
+      })
+    ).toBe(3)
+  })
+
+  it('counts an active session whose inflight has not been filled in', () => {
+    expect(
+      vmRequestingCount({
+        inflight: 0,
+        seat_sessions: [
+          { index: 0, session_id: 'a', state: 'active', inflight: 0 },
+        ],
+      })
+    ).toBe(1)
+  })
+
+  it('does not let a stale VM inflight counter stand in for an empty seat book', () => {
+    expect(vmRequestingCount({ inflight: 1, seat_sessions: [] })).toBe(0)
+  })
+
+  it('falls back to VM inflight when the row has no per-session book', () => {
+    expect(vmRequestingCount({ inflight: 2 })).toBe(2)
+    expect(vmRequestingCount({ inflight: 0, seat_sessions: null })).toBe(0)
+  })
+})
+
+describe('vmFailedAt', () => {
+  it('uses the recorded unschedulable time, not the latest probe', () => {
+    const revokedAt = '2026-11-21T16:17:18.882Z'
+    const vm = liveVm({
+      unschedulable_at: revokedAt,
+      last_probe: { at: '2026-11-22T05:10:00.000Z' },
+      refreshed_at: '2026-11-21T14:52:07.253Z',
+    } as Partial<Vm>)
+    expect(vmFailedAt(vm)).toBe(Date.parse(revokedAt))
+  })
+
+  it('falls back to the latest probe/refresh stamp when none is recorded', () => {
+    const vm = liveVm({
+      last_probe: { at: '2026-11-22T05:10:00.000Z' },
+      refreshed_at: '2026-11-21T14:52:07.253Z',
+    } as Partial<Vm>)
+    expect(vmFailedAt(vm)).toBe(Date.parse('2026-11-22T05:10:00.000Z'))
+  })
+})
+
+describe('custom quota window restriction labels (#1744)', () => {
+  it('formats quota_24h_header as 24h 限制', () => {
+    const slot = {
+      id: 'vm-24h',
+      platform: 'openai',
+      has_token: true,
+      schedulable: true,
+      schedule_state: 'restricted',
+      restriction_reason: 'quota_24h_header',
+    } as Vm
+    expect(restrictionCopy(slot)).toContain('24h 限制')
+  })
+
+  it('maps daily_session_limit new_session restriction to caution daily_session tone', () => {
+    const resetAt = Date.parse('2026-12-02T00:00:00.000Z')
+    const capped = liveVm({
+      schedule_state: 'restricted',
+      restriction_scope: 'new_session',
+      restriction_reason: 'daily_session_limit',
+      restriction_text: '今日新会话上限',
+      restriction_until: resetAt,
+    })
+    expect(poolStatus(capped)).toMatchObject({
+      key: 'daily_session',
+      text: '今日新会话上限',
+      cls: 'caution',
+    })
+    expect(accountStatus(capped)).toMatchObject({
+      key: 'daily_session',
+      text: '今日新会话上限',
+      cls: 'caution',
+    })
+    expect(restrictionCopy(capped)).toBe('今日新会话上限')
+    expect(scheduleStateLabel(capped)).toBe('受限')
+    expect(fleetGroup(capped)).toBe('restricted')
+
+    const fallbackText = liveVm({
+      schedule_state: 'restricted',
+      restriction_scope: 'new_session',
+      restriction_reason: 'daily_session_limit',
+      availability: undefined,
+    })
+    expect(poolStatus(fallbackText)).toMatchObject({
+      key: 'daily_session',
+      text: '今日新会话上限',
+      cls: 'caution',
+    })
+  })
+})
+
+describe('vmRunning', () => {
+  it('reports running for a live container even when no credential is bound', () => {
+    expect(
+      vmRunning({ id: 'vm-07', status: 'running', has_token: false })
+    ).toBe(true)
+    expect(vmRunning({ id: 'vm-07', status: 'ok', has_token: false })).toBe(
+      true
+    )
+  })
+
+  it('reports stopped for stopped, dead, or disabled slots even with a token', () => {
+    expect(vmRunning({ id: 'vm-06', status: 'stopped', has_token: true })).toBe(
+      false
+    )
+    expect(vmRunning({ id: 'vm-06', status: 'dead', has_token: true })).toBe(
+      false
+    )
+    expect(
+      vmRunning({ id: 'vm-06', status: 'disabled', has_token: true })
+    ).toBe(false)
+    expect(vmRunning(undefined)).toBe(false)
+  })
+
+  it('falls back to active or has_token only when status is omitted', () => {
+    expect(vmRunning({ id: 'vm-legacy', has_token: true })).toBe(true)
+    expect(vmRunning({ id: 'vm-empty', has_token: false })).toBe(false)
+    expect(vmRunning({ id: 'vm-active', active: true, has_token: false })).toBe(
+      true
+    )
   })
 })

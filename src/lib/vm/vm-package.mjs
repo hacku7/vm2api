@@ -8,7 +8,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { validTimezone } from '../core/timezone.mjs'
 import { normalizeAuthScheme } from '../oauth/auth-scheme.mjs'
-import { persistOauthToVm, readWorkerCredentialFile, writeWorkerCredentialFile } from '../oauth/oauth-credentials.mjs'
+import {
+  persistOauthToVm,
+  readWorkerCredentialFile,
+  syncSlotClaudeProfileJson,
+  writeWorkerCredentialFile,
+} from '../oauth/oauth-credentials.mjs'
+import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
+import { slotHome } from './slot-identity.mjs'
 import { oauthToSub2apiExport, sub2apiAccountToOauth } from '../oauth/sub2api-account.mjs'
 import { parseScheduleLevelInput } from '../pool/credential-weight.mjs'
 import { applyScheduleOff, applyUnschedulable, migrateScheduleRecord } from '../pool/schedule-state.mjs'
@@ -25,13 +32,17 @@ import { assignComputerFingerprint } from '../identity/slot-computer.mjs'
 import { VM_ORIGIN, canBindProxyToVm, normalizeOwnerId } from '../admin/resource-owner.mjs'
 import { readCodexAccounts, writeCodexAccounts } from './codex-slot.mjs'
 import { hasBoundExit, isLocalEgressProxy } from './egress.mjs'
-import { OS_CATALOG, STANDARD_LOCALE, nextNumericIndex, padVm, parseVmIndex } from './vm-runtime.mjs'
+import { isCragDebian13Kernel } from './custom-os-runtime.mjs'
+import { normalizeOsKernel } from './os-catalog.mjs'
+import { STANDARD_LOCALE, nextNumericIndex, padVm, parseVmIndex } from './vm-runtime.mjs'
 import { parseSocks5Fields } from './proxy-pool.mjs'
 import { seedFreshCliHome } from './vm-recreate.mjs'
 import { atomicWriteJson, isValidVmId } from './vm-file.mjs'
 import { bindVmProxy, getVm, listVms } from './vm-registry.mjs'
 import { isCodexVm, stampVmKind } from './vm-kind.mjs'
+import { resolveMigratedVmName } from './slot-code.mjs'
 import { normalizeVmConfig, resolveMachineSpec } from './machine-spec.mjs'
+import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import {
   SESSION_SLOT_MAX,
   SESSION_SLOT_MIN,
@@ -40,6 +51,7 @@ import {
   normalizeSlotPersonaPreset,
   parseCragKernelVersionPatch,
   parseKernelDataplanePatch,
+  slotSupportsMachineProfileKernel,
 } from './slot-engine.mjs'
 export const VM_PACKAGE_TYPE = 'vm2api-vm-package'
 export const VM_PACKAGE_VERSION = 1
@@ -106,6 +118,22 @@ function policyFromVm(vm, codex) {
     out.sessionSlots = policy.sessionSlots
     out.sessionSlotsOverride = policy.sessionSlotsOverride === true
   }
+  if (!codex) {
+    if (policy.maxPrimarySessionsOverride === true && integer(policy.maxPrimarySessions, 1, SESSION_SLOT_MAX)) {
+      out.maxPrimarySessions = policy.maxPrimarySessions
+      out.maxPrimarySessionsOverride = true
+    } else {
+      out.maxPrimarySessions = null
+      out.maxPrimarySessionsOverride = false
+    }
+    if (policy.maxSubagentsPerSessionOverride === true && integer(policy.maxSubagentsPerSession, 0, SESSION_SLOT_MAX)) {
+      out.maxSubagentsPerSession = policy.maxSubagentsPerSession
+      out.maxSubagentsPerSessionOverride = true
+    } else {
+      out.maxSubagentsPerSession = null
+      out.maxSubagentsPerSessionOverride = false
+    }
+  }
   if (policy.priority != null) out.priority = policy.priority
   if (policy.quota && typeof policy.quota === 'object') out.quota = policy.quota
   if (Array.isArray(policy.allowed_models)) out.allowed_models = policy.allowed_models
@@ -167,7 +195,7 @@ export function buildVmPackage({
       name: vm.name || vm.id,
       platform: kind.platform,
       family: kind.family,
-      kernel: OS_CATALOG[vm.kernel] ? vm.kernel : DEFAULT_KERNEL,
+      kernel: normalizeOsKernel(vm.kernel) || DEFAULT_KERNEL,
       timezone: vm.timezone || null,
       timezone_source: vm.timezone_source || 'auto',
       locale: vm.locale || STANDARD_LOCALE,
@@ -235,6 +263,28 @@ function parsePolicy(raw, codex) {
     } else {
       value.sessionSlots = raw.sessionSlots
       value.sessionSlotsOverride = raw.sessionSlotsOverride !== false
+    }
+  }
+  if (!codex && has(raw, 'maxPrimarySessions')) {
+    if (raw.maxPrimarySessions == null) {
+      value.maxPrimarySessions = null
+      value.maxPrimarySessionsOverride = false
+    } else if (!integer(raw.maxPrimarySessions, 1, SESSION_SLOT_MAX)) {
+      return fail('invalid_package', 'maxPrimarySessions 超出范围')
+    } else {
+      value.maxPrimarySessions = raw.maxPrimarySessions
+      value.maxPrimarySessionsOverride = raw.maxPrimarySessionsOverride !== false
+    }
+  }
+  if (!codex && has(raw, 'maxSubagentsPerSession')) {
+    if (raw.maxSubagentsPerSession == null) {
+      value.maxSubagentsPerSession = null
+      value.maxSubagentsPerSessionOverride = false
+    } else if (!integer(raw.maxSubagentsPerSession, 0, SESSION_SLOT_MAX)) {
+      return fail('invalid_package', 'maxSubagentsPerSession 超出范围')
+    } else {
+      value.maxSubagentsPerSession = raw.maxSubagentsPerSession
+      value.maxSubagentsPerSessionOverride = raw.maxSubagentsPerSessionOverride !== false
     }
   }
   if (has(raw, 'weight')) {
@@ -328,8 +378,13 @@ export function parseVmPackage(doc) {
   if (!isValidVmId(id)) return fail('invalid_id', 'vm.id 无效')
   const probe = { platform: vm.platform, family: vm.family }
   const codex = isCodexVm(probe)
-  if (vm.kernel != null && vm.kernel !== '' && !OS_CATALOG[vm.kernel]) {
+  const requestedKernel = vm.kernel != null && vm.kernel !== '' ? normalizeOsKernel(vm.kernel) : DEFAULT_KERNEL
+  if (vm.kernel != null && vm.kernel !== '' && !requestedKernel) {
     return fail('invalid_kernel', '未知系统')
+  }
+  const cragDebian13Package = isCragDebian13Kernel(requestedKernel)
+  if (codex && cragDebian13Package) {
+    return fail('invalid_create_dataplane', 'crag-debian13 仅支持 Anthropic CRAG 槽位')
   }
   let timezone = null
   if (vm.timezone != null && String(vm.timezone).trim() !== '') {
@@ -348,6 +403,8 @@ export function parseVmPackage(doc) {
   if (!dataplane.ok) return fail('invalid_package', dataplane.error || 'dataplane 无效')
   const cragVersion = parseCragKernelVersionPatch(vm.crag_kernel_version)
   if (!cragVersion.ok) return fail('invalid_package', cragVersion.error || 'crag_kernel_version 无效')
+  const effectiveDataplane = !codex && cragDebian13Package ? 'crag' : dataplane.value
+  const effectiveCragVersion = !codex && cragDebian13Package ? cragVersion.value || 'v2' : cragVersion.value
   const policy = parsePolicy(vm.policy, codex)
   if (!policy.ok) return policy
   const proxy = parseProxy(doc.proxy)
@@ -365,7 +422,7 @@ export function parseVmPackage(doc) {
         name: cleanText(vm.name, 80),
         platform: codex ? 'openai' : 'anthropic',
         family: codex ? 'codex' : 'claude',
-        kernel: OS_CATALOG[vm.kernel] ? vm.kernel : DEFAULT_KERNEL,
+        kernel: requestedKernel,
         timezone,
         timezone_source: source || (timezone ? 'manual' : 'auto'),
         locale: cleanText(vm.locale, 64) || STANDARD_LOCALE,
@@ -373,8 +430,8 @@ export function parseVmPackage(doc) {
         note: cleanText(vm.note, 240),
         persona_preset: persona,
         inference_engine: engine,
-        dataplane: dataplane.value,
-        crag_kernel_version: cragVersion.value,
+        dataplane: effectiveDataplane,
+        crag_kernel_version: effectiveCragVersion,
         auth_scheme: auth,
         proxy_cli_enabled: vm.proxy_cli_enabled === true,
         schedulable: vm.schedulable !== false,
@@ -409,6 +466,14 @@ function applyPolicy(vm, policy, codex) {
   if (!codex && has(policy, 'sessionSlots')) {
     vm.policy.sessionSlots = policy.sessionSlots
     vm.policy.sessionSlotsOverride = policy.sessionSlotsOverride === true
+  }
+  if (!codex && has(policy, 'maxPrimarySessions')) {
+    vm.policy.maxPrimarySessions = policy.maxPrimarySessions
+    vm.policy.maxPrimarySessionsOverride = policy.maxPrimarySessionsOverride === true
+  }
+  if (!codex && has(policy, 'maxSubagentsPerSession')) {
+    vm.policy.maxSubagentsPerSession = policy.maxSubagentsPerSession
+    vm.policy.maxSubagentsPerSessionOverride = policy.maxSubagentsPerSessionOverride === true
   }
   if (has(policy, 'weight')) vm.policy.weight = policy.weight
   if (has(policy, 'priority')) {
@@ -492,10 +557,57 @@ function writeCredential(projectRoot, id, spec) {
     return { ok: true, account: saved[0] }
   }
   const home = path.join(projectRoot, 'vms', id, 'cli-home')
+  const vmPath = path.join(projectRoot, 'vms', `${id}.json`)
   const oauth = spec.credential.oauth
-  const file = writeWorkerCredentialFile(home, oauth)
+  let vmRecord = null
+  try {
+    vmRecord = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  } catch {}
+  let oauthToWrite = oauth
+  let includeMachineProfile = false
+  if (vmRecord && !isCodexVm(vmRecord)) {
+    const hadOptIn = vmRecord.machine_profile_opt_in === true
+    const ensured = ensureVmSlotMachineProfile(vmRecord, {
+      accountUuid: oauth.account_uuid || null,
+      email: oauth.email || null,
+      orgUuid: oauth.org_uuid || null,
+      timezoneHint: vmRecord.proxy?.geo?.timezone || vmRecord.timezone || undefined,
+    })
+    if (ensured.profile) {
+      vmRecord.machine_profile_opt_in = true
+      includeMachineProfile = slotSupportsMachineProfileKernel(projectRoot, vmRecord, { homeDir: home })
+      if (includeMachineProfile) {
+        oauthToWrite = {
+          ...oauth,
+          machineProfile: toPublicSlotMachineProfile(ensured.profile),
+        }
+      } else if (oauth && typeof oauth === 'object' && ('machineProfile' in oauth || 'machine_profile' in oauth)) {
+        const { machineProfile: _mp1, machine_profile: _mp2, ...restOauth } = oauth
+        oauthToWrite = restOauth
+      }
+      if (ensured.changed || !hadOptIn) {
+        vmRecord.updated_at = new Date().toISOString()
+        atomicWriteJson(vmPath, vmRecord, { mode: 0o600 })
+      }
+    }
+  }
+  const file = writeWorkerCredentialFile(
+    home,
+    oauthToWrite,
+    includeMachineProfile ? { vm: vmRecord } : { includeMachineProfile: false },
+  )
   if (!file) return fail('credential_required', 'Claude 包需要 access_token、refresh_token 或 api_key')
-  persistOauthToVm(path.join(projectRoot, 'vms', `${id}.json`), oauth, { acceptLiveGrant: true, operatorImport: true })
+  persistOauthToVm(vmPath, oauthToWrite, { acceptLiveGrant: true, operatorImport: true })
+  try {
+    const saved = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    if (saved && !isCodexVm(saved) && saved.machine_profile?.device_id) {
+      syncSlotClaudeProfileJson(home, saved, {
+        workDir: '/run/kin/work',
+        containerHome: slotHome(saved),
+        wipeAccountState: false,
+      })
+    }
+  } catch {}
   return { ok: true }
 }
 
@@ -555,10 +667,13 @@ async function attachProxy(projectRoot, id, spec, proxyPool, ownerUserId) {
   return { ok: true }
 }
 
-function finishControl(projectRoot, id, spec, status) {
+function finishControl(projectRoot, id, spec, status, { telemetryDefaultEnabled = false } = {}) {
   const file = path.join(projectRoot, 'vms', `${id}.json`)
   const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
   applyTraits(vm, spec)
+  if (telemetryDefaultEnabled === true && !isCodexVm(vm)) {
+    vm.seed_policy = standardSeedPolicy(vm.seed_policy || {}, { defaultEnabled: true })
+  }
   applySchedule(vm, spec, credentialPresent(spec, vm))
   vm.status = status
   // Do not reset proxy_cli_enabled: attachProxy/bindVmProxy owns it.
@@ -595,6 +710,9 @@ export async function commitVmPackage({
   owner = { role: 'admin', userId: null },
   proxyPool,
   occupied = [],
+  telemetryDefaultEnabled = false,
+  slotRegistry = null,
+  lifecycleTracker = null,
 }) {
   if (!parsed?.ok)
     return { ok: false, status: 400, error: parsed?.error || { code: 'invalid_package', message: '包无效' } }
@@ -646,9 +764,10 @@ export async function commitVmPackage({
       unschedulable: { reason: 'no_credential', detail: null, at: new Date().toISOString() },
       proxy_cli_enabled: false,
       proxy_required: false,
-      seed_policy: standardSeedPolicy(),
+      seed_policy: standardSeedPolicy({}, { defaultEnabled: telemetryDefaultEnabled === true }),
       runtime: { type: 'docker' },
       machine: resolveMachineSpec({ config: normalizeVmConfig(), runtime: 'docker' }),
+      ...(!spec.codex ? { machine_profile_opt_in: true } : {}),
       owner_user_id: owner.role === 'user' ? normalizeOwnerId(owner.userId) : null,
       origin: owner.role === 'user' ? VM_ORIGIN.userCreated : VM_ORIGIN.platform,
     }
@@ -675,6 +794,9 @@ export async function commitVmPackage({
     return { ok: false, status: 403, error: { code: 'proxy_forbidden', message: '无权绑定这个出口' } }
   }
   applyTraits(vm, spec)
+  if (create && telemetryDefaultEnabled === true && !isCodexVm(vm)) {
+    vm.seed_policy = standardSeedPolicy(vm.seed_policy || {}, { defaultEnabled: true })
+  }
   applySchedule(vm, spec, false)
   atomicWriteJson(file, vm, { mode: 0o600 })
   if (create) {
@@ -688,7 +810,7 @@ export async function commitVmPackage({
 
   const written = writeCredential(projectRoot, id, spec)
   if (!written.ok) return { ok: false, status: 400, error: written.error }
-  let saved = finishControl(projectRoot, id, spec, status)
+  let saved = finishControl(projectRoot, id, spec, status, { telemetryDefaultEnabled })
   if (written.account) {
     mirrorCodex(saved, written.account)
     saved.updated_at = new Date().toISOString()
@@ -696,11 +818,83 @@ export async function commitVmPackage({
   }
   const attached = await attachProxy(projectRoot, id, spec, proxyPool, saved.owner_user_id || null)
   if (!attached.ok) return { ok: false, status: 400, error: attached.error }
-  saved = finishControl(projectRoot, id, spec, status)
+  saved = finishControl(projectRoot, id, spec, status, { telemetryDefaultEnabled })
   if (written.account) mirrorCodex(saved, written.account)
   // Flag already follows the bound exit from attachProxy.
   saved.updated_at = new Date().toISOString()
   atomicWriteJson(file, saved, { mode: 0o600 })
+  try {
+    const provider = spec.codex ? 'openai' : 'anthropic'
+    const email = spec.codex
+      ? saved.codex?.email || written.account?.email || null
+      : saved.claude?.email || spec.credential?.oauth?.email || null
+    const ensuredSlot = slotRegistry?.ensureSlot?.({
+      rawId: id,
+      provider,
+      email,
+      displayName: saved.name || null,
+    })
+    if (ensuredSlot?.slot_code) {
+      const nextName = resolveMigratedVmName(saved.name, id, ensuredSlot.slot_code)
+      if (
+        saved.slot_code !== ensuredSlot.slot_code ||
+        saved.slot_seq !== ensuredSlot.slot_seq ||
+        saved.name !== nextName
+      ) {
+        saved.slot_code = ensuredSlot.slot_code
+        saved.slot_seq = ensuredSlot.slot_seq
+        saved.name = nextName
+        saved.updated_at = new Date().toISOString()
+        atomicWriteJson(file, saved, { mode: 0o600 })
+        slotRegistry?.syncSlotMetadata?.({ rawId: id, provider, displayName: nextName })
+      }
+    }
+    if (lifecycleTracker && spec.credential) {
+      if (spec.codex && written.account) {
+        const credKey =
+          deriveCredentialKey({
+            provider: 'openai',
+            chatgptAccountId: written.account.chatgpt_account_id || saved.codex?.chatgpt_account_id || null,
+            email,
+            secretMaterial: written.account.refresh_token || written.account.access_token || null,
+            authMethod: 'oauth',
+          }) || `openai:slot:${id}`
+        lifecycleTracker.onCredentialLoaded({
+          slotId: id,
+          provider: 'openai',
+          credentialKey: credKey,
+          authMethod: 'oauth',
+          externalAccountId: written.account.chatgpt_account_id || saved.codex?.chatgpt_account_id || null,
+          email,
+          state: 'normal',
+          isHealthy: saved.schedulable !== false,
+          slotCode: ensuredSlot?.slot_code || null,
+        })
+      } else if (!spec.codex && spec.credential.oauth) {
+        const oauth = spec.credential.oauth
+        const authMethod = oauth.mode || saved.claude?.mode || 'oauth'
+        const credKey =
+          deriveCredentialKey({
+            provider: 'anthropic',
+            accountUuid: saved.claude?.account_uuid || oauth.account_uuid || null,
+            email,
+            secretMaterial: oauth.api_key || oauth.refresh_token || oauth.access_token || null,
+            authMethod,
+          }) || `anthropic:slot:${id}`
+        lifecycleTracker.onCredentialLoaded({
+          slotId: id,
+          provider: 'anthropic',
+          credentialKey: credKey,
+          authMethod,
+          externalAccountId: saved.claude?.account_uuid || oauth.account_uuid || null,
+          email,
+          state: 'ok',
+          isHealthy: saved.schedulable !== false,
+          slotCode: ensuredSlot?.slot_code || null,
+        })
+      }
+    }
+  } catch {}
   return { ok: true, status: create ? 201 : 200, vm: saved, renamed_from: renamedFrom }
 }
 

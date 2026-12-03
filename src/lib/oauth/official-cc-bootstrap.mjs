@@ -1,15 +1,17 @@
 /**
- * Post-OAuth workflow: run the slot's cli-node with the imported credential,
- * complete one hello turn, then optionally keep it resident. Slot /usage and
- * seed follow. Existing native identity, settings, credentials and telemetry
- * backlog survive initialization and reauthorization.
+ * Post-OAuth workflow: run CRAG's packaged native Claude Code with the imported
+ * credential, complete one hello turn, then optionally keep it resident. Slot
+ * /usage and seed follow. Existing native identity, settings, credentials and
+ * telemetry backlog survive initialization and reauthorization.
  *
  * Telemetry synchronization publishes the saved VM policy; it never opts a
  * VM in, rotates identity, or restarts the telemetry/inference process.
  * Node restart restores already-initialized residents without another hello.
- * Every bootstrap CLI runs with CLAUDE_CODE_HOST_REFRESH=1 plus the supported
- * CLAUDE_CODE_VERSION. The guest Go Refresher is the only RT writer; Node never
- * dials Anthropic.
+ * The native CLI runs only after the slot grant is still inside its expiry
+ * and `.credentials.json` is the relative symlink onto `credentials.json`.
+ * It keeps its own identity: no CLAUDE_CODE_VERSION and no injected system
+ * prompt. The guest Go Refresher is the only RT writer; Node never dials
+ * Anthropic.
  * After hello, quota is CLI `/usage` inside the slot (one try, then two retries).
  * Account tier comes from GET /api/oauth/profile via kin-worker oauth.
  */
@@ -18,44 +20,34 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import {
-  parseVmIndex,
-  containerName,
-  officialCcUidGid,
-  syncNativeTelemetry,
-  isSlotProxyDesynced,
-} from '../vm/vm-runtime.mjs'
+import { containerName, officialCcUidGid, syncNativeTelemetry, isSlotProxyDesynced } from '../vm/vm-runtime.mjs'
 import { slotMemory } from '../vm/machine-spec.mjs'
 import { isKvmRuntime } from '../vm/runtime-kind.mjs'
+import { isCustomKvmMode } from '../vm/custom-os-runtime.mjs'
 import { slotExecArgv } from '../vm/slot-exec.mjs'
 import { reloadSlotReady } from '../vm/slot-runtime.mjs'
-import {
-  hasAccessPresence,
-  hasRefreshPresence,
-  needsRefresh,
-  readWorkerCredentialFile,
-  ensureOfficialCredentialLink,
-} from './oauth-credentials.mjs'
+import { needsRefresh, readWorkerCredentialFile, ensureOfficialCredentialLink } from './oauth-credentials.mjs'
 import { canOfficialCc, credentialModeOfVm } from './credential-mode.mjs'
 import { ensureWorkerCredential } from '../transport/go-worker-client.mjs'
-import { inferTierFromOfficialStats, parseOfficialCcStats, tierFromOauthProfile } from './official-cc-stats.mjs'
-import { flattenOauthIdentity } from './oauth-identity.mjs'
+import { inferTierFromOfficialStats, parseOfficialCcStats } from './official-cc-stats.mjs'
+import { flattenOauthIdentity, oauthSubscriptionFromProfile } from './oauth-identity.mjs'
 import { defaultSeedPolicy } from '../protocol/seed-policy.mjs'
-import { OFFICIAL_CLI_VERSION } from '../identity/vm-identity.mjs'
 import { applyOfficialFingerprintToVm, readOfficialCcIdentity } from '../identity/official-fingerprint.mjs'
 import { writeSlotSeedFiles, inferProjectRootFromCliHome } from '../vm/slot-seed.mjs'
 import { applyNativeTelemetry } from '../vm/fleet-update.mjs'
 import { atomicWriteJson, listVmRecordFiles } from '../vm/vm-file.mjs'
 import {
-  CONTAINER_CLI_NODE_BIN,
+  LOCAL_CRAG_CLAUDE,
+  REMOTE_CRAG_CLAUDE,
   normalizeOfficialCcInference,
   resolveOfficialCcInference,
-  resolveSlotClaude,
+  slotLocalCragClaude,
 } from '../vm/slot-engine.mjs'
+import { slotHome, slotUser } from '../vm/slot-identity.mjs'
 import { getVm } from '../vm/vm-registry.mjs'
 import { guardUsageTier } from '../pool/claude-tier.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
-import { CRS_OFFICIAL_CLI_SYSTEM } from '../identity/crs-persona.mjs'
+import { cragSlotArch, elfMachineArch, materializeCragV2, normalizeCragArch } from '../vm/wrap-cli-runtime.mjs'
 
 export { officialCcUidGid } from '../vm/vm-runtime.mjs'
 export const DEFAULT_HELLO_PROMPT = 'hello'
@@ -200,10 +192,7 @@ export function applyContainerMemory(vmId, memory, vm) {
   return sh(['docker', 'update', '--memory', mem, '--memory-swap', mem, containerName(vmId)], { timeout: 15_000 })
 }
 
-/**
- * Marks bootstrap CLI processes. They share the cli-node binary with the
- * kernel's native CLI, so neither a path nor a pkill pattern can tell them apart.
- */
+/** Marks bootstrap CLI processes. They share the native binary with inference. */
 const OFFICIAL_CC_MARKER = 'KIN_OFFICIAL_CC=1'
 
 function officialCcMarkedPidsScript(action) {
@@ -305,49 +294,173 @@ export function restoreSlotMemoryAfterOfficialCc(vmId, idleMemory, { keepCli = f
   return applyContainerMemory(vmId, idleMemory || slotIdleMemory(vm), vm)
 }
 
-export function startOfficialCcResidentProcess({ vmId, projectRoot, uid, gid, timezone, locale, vm }) {
-  const script = path.join(scriptsDir(), 'official-cc-resident.py')
-  const runDir = officialCcRunDir(projectRoot, vmId)
-  fs.mkdirSync(runDir, { recursive: true, mode: 0o700 })
-  const pidFile = officialCcPidPath(projectRoot, vmId, 'resident')
-  const execArgv = slotExecArgv(vm || { id: vmId }, [CONTAINER_CLI_NODE_BIN], {
-    user: `${uid}:${gid}`,
+function resolveOfficialCcExecUser(targetVm, host, uid, gid) {
+  if (isKvmRuntime(targetVm) && isCustomKvmMode({ vm: targetVm })) {
+    const guestUser = host.execUser(targetVm)
+    if (guestUser) return guestUser
+  }
+  return `${uid}:${gid}`
+}
+
+function splitUidGid(spec, fallbackUid, fallbackGid) {
+  const [rawUid, rawGid] = String(spec || '').split(':')
+  return {
+    uid: rawUid || String(fallbackUid),
+    gid: rawGid || String(fallbackGid),
+  }
+}
+
+const NO_CORE_DUMP_SHELL = 'ulimit -c 0 2>/dev/null; exec "$@"'
+
+/**
+ * Wrap in-container official Claude CLI invocations so a Bun/QEMU abort cannot
+ * write multi-GB core dumps onto the host root filesystem (docker exec itself
+ * does not support --ulimit) (#1987).
+ */
+export function wrapOfficialCcNoCoreCmd(argv) {
+  return ['sh', '-c', NO_CORE_DUMP_SHELL, '_', ...argv]
+}
+
+/**
+ * Detect when running the official Claude CLI binary inside a local Docker slot
+ * would execute under cross-architecture qemu-user emulation (e.g. amd64 Bun on
+ * an arm64 host), where JavaScriptCore aborts during heap init (#1987).
+ * KVM slots run a full guest kernel and remote hosts run on their own CPU arch.
+ */
+export function officialCcArchMismatch(projectRoot, vm, options = {}) {
+  if (!vm || isKvmRuntime(vm) || slotHost(vm).bakedKernel) return null
+  const hostArch = normalizeCragArch(options.arch ?? process.arch)
+  if (!hostArch) return null
+  let slotArch = ''
+  if (projectRoot && vm.id) {
+    slotArch = elfMachineArch(officialCcNativeCli(officialCcHome(projectRoot, vm.id)))
+  }
+  if (!slotArch) {
+    slotArch = cragSlotArch(projectRoot, vm, options)
+  }
+  if (!slotArch || slotArch === 'darwin' || slotArch === hostArch) return null
+  return {
+    hostArch,
+    slotArch,
+    reason: 'arch_mismatch_emulated',
+    error: `official Claude Code bootstrap unsupported under cross-arch emulation (host ${hostArch}, slot ${slotArch}); serving path continues via native cli-node`,
+  }
+}
+
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
+const STDERR_SIGNAL_RE =
+  /^(?:ASSERTION FAILED:|panic\([^)]*\):|qemu:|fatal:|error:|oh no:|segfault|illegal instruction)/i
+
+/**
+ * Extract a concise crash diagnostic from official Claude CLI stderr (e.g. Bun
+ * MemoryExhaustion / qemu uncaught signal) so status.error is actionable instead
+ * of an opaque hello=137 (#1987).
+ */
+export function summarizeOfficialCcStderr(stderrText, exitCode = null) {
+  const cleaned = String(stderrText || '')
+    .replace(ANSI_ESCAPE_RE, '')
+    .replace(/\r/g, '\n')
+  const lines = cleaned
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line && !/^[=\-*_~]{3,}$/.test(line))
+  if (!lines.length) return null
+  const picked = []
+  const seen = new Set()
+  for (const line of lines) {
+    if (!STDERR_SIGNAL_RE.test(line)) continue
+    if (seen.has(line)) continue
+    seen.add(line)
+    picked.push(line)
+    if (picked.length >= 2) break
+  }
+  const detail = (picked.length ? picked.join(' | ') : lines[0]).slice(0, 240)
+  return exitCode != null ? `official claude exit ${exitCode}: ${detail}` : detail
+}
+
+function readOfficialCcStderrSnippet(errFile, maxBytes = 16384) {
+  if (!errFile) return ''
+  let fd = null
+  try {
+    fd = fs.openSync(errFile, 'r')
+    const buf = Buffer.alloc(maxBytes)
+    const n = fs.readSync(fd, buf, 0, maxBytes, 0)
+    return n > 0 ? buf.subarray(0, n).toString('utf8') : ''
+  } catch {
+    return ''
+  } finally {
+    if (fd != null) {
+      try {
+        fs.closeSync(fd)
+      } catch {}
+    }
+  }
+}
+
+export function buildOfficialCcResidentLaunch({ vmId, uid, gid, timezone, locale, vm }) {
+  const targetVm = vm || { id: vmId }
+  const host = slotHost(targetVm)
+  const userHome = slotHome(targetVm)
+  const userName = slotUser(targetVm)
+  const execUser = resolveOfficialCcExecUser(targetVm, host, uid, gid)
+  const execIds = splitUidGid(execUser, uid, gid)
+  const bin = host.bakedKernel ? REMOTE_CRAG_CLAUDE : slotLocalCragClaude(targetVm)
+  const execArgv = slotExecArgv(targetVm, wrapOfficialCcNoCoreCmd([bin]), {
+    user: execUser,
     env: [
-      'HOME=/home/kincli',
-      'TMPDIR=/home/kincli/.cache/tmp',
+      `HOME=${userHome}`,
+      `USER=${userName}`,
+      `LOGNAME=${userName}`,
+      `TMPDIR=${userHome}/.cache/tmp`,
       `TZ=${timezone || 'UTC'}`,
       `LANG=${locale || 'en_US.UTF-8'}`,
       `LC_ALL=${locale || 'en_US.UTF-8'}`,
-      'PATH=/home/kincli/.local/bin:/usr/bin:/bin',
+      `PATH=${userHome}/.local/bin:/usr/bin:/bin`,
       'CLAUDE_CODE_HOST_REFRESH=1',
-      `CLAUDE_CODE_VERSION=${OFFICIAL_CLI_VERSION}`,
       'USER_TYPE=external',
       OFFICIAL_CC_MARKER,
       'CLAUDE_CODE_USE_BEDROCK=0',
       'CLAUDE_CODE_USE_VERTEX=0',
-      'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0',
       'DISABLE_TELEMETRY=1',
       'DO_NOT_TRACK=1',
       'ANTHROPIC_BASE_URL=',
       'ANTHROPIC_API_KEY=',
       'ANTHROPIC_AUTH_TOKEN=',
     ],
-    workdir: '/home/kincli',
+    workdir: userHome,
     interactive: true,
     tty: true,
   })
+  return {
+    execUser,
+    execUid: execIds.uid,
+    execGid: execIds.gid,
+    userHome,
+    userName,
+    bin,
+    execArgv,
+  }
+}
+
+export function startOfficialCcResidentProcess({ vmId, projectRoot, uid, gid, timezone, locale, vm }) {
+  const script = path.join(scriptsDir(), 'official-cc-resident.py')
+  const runDir = officialCcRunDir(projectRoot, vmId)
+  fs.mkdirSync(runDir, { recursive: true, mode: 0o700 })
+  const pidFile = officialCcPidPath(projectRoot, vmId, 'resident')
+  const launch = buildOfficialCcResidentLaunch({ vmId, uid, gid, timezone, locale, vm })
   const child = spawn('python3', [script], {
     env: {
       ...process.env,
       KIN_CONTAINER: containerName(vmId),
-      KIN_UID: String(uid),
-      KIN_GID: String(gid),
-      KIN_CLI_BIN: CONTAINER_CLI_NODE_BIN,
-      KIN_CLI_VERSION: OFFICIAL_CLI_VERSION,
+      KIN_UID: launch.execUid,
+      KIN_GID: launch.execGid,
+      KIN_SLOT_HOME: launch.userHome,
+      KIN_SLOT_USER: launch.userName,
+      KIN_CLI_BIN: launch.bin,
       TZ: timezone || 'UTC',
       LANG: locale || 'en_US.UTF-8',
       LC_ALL: locale || 'en_US.UTF-8',
-      KIN_DOCKER_ARGV: JSON.stringify(execArgv),
+      KIN_DOCKER_ARGV: JSON.stringify(launch.execArgv),
     },
     detached: true,
     stdio: 'ignore',
@@ -527,9 +640,21 @@ export function officialCcHome(projectRoot, vmId) {
   return path.join(projectRoot, 'vms', vmId, 'cli-home')
 }
 
-/** Slot cli-node on the host; wrap-cli sync installs it under the slot home. */
+/** Slot cli-node on the host; setup-token still uses it. Init uses the native package. */
 export function officialCcHostCli(homeDir) {
   return path.join(homeDir, '.kin', 'cli-node')
+}
+
+export function officialCcNativeCli(homeDir) {
+  return path.join(homeDir, '.kin', path.posix.relative('/home/kincli/.kin', LOCAL_CRAG_CLAUDE))
+}
+
+export function ensureOfficialCcNativeCli(projectRoot, vm, homeDir, { uid, gid, ...runtimeOptions } = {}) {
+  const staged = officialCcNativeCli(homeDir)
+  if (!slotHost(vm).bakedKernel && !fs.existsSync(staged)) {
+    materializeCragV2(projectRoot, vm, { uid, gid, select: false, ...runtimeOptions })
+  }
+  return staged
 }
 
 export function officialCcStatusPath(homeDir) {
@@ -623,7 +748,7 @@ export function summarizeOfficialCcHome(homeDir) {
     has_user_id: !!identity.user_id,
     has_machine_id: !!identity.machine_id,
     has_completed_onboarding: !!doc.hasCompletedOnboarding,
-    has_cli_node: fs.existsSync(officialCcHostCli(homeDir)),
+    has_cli_node: fs.existsSync(officialCcNativeCli(homeDir)),
   }
 }
 
@@ -699,14 +824,41 @@ export function wipeOfficialFirstUseHome(homeDir, { uid, gid } = {}) {
  * that name onto host-owned credentials.json so wrap cannot copy RT.
  */
 export function materializeOfficialClaudeCredentials(homeDir, { uid, gid } = {}) {
-  return ensureOfficialCredentialLink(homeDir, { uid, gid })
+  return ensureOfficialCredentialLink(homeDir, { uid, gid, adoptOfficial: false })
+}
+
+/** Init may run only when the on-disk grant is inside its expiry and the alias is the relative symlink. */
+export function officialCcNativeReady(homeDir) {
+  const cred = readWorkerCredentialFile(homeDir)
+  if (!cred?.access_token || !cred?.refresh_token || needsRefresh(cred.expires_at, Date.now(), 0)) {
+    return { ok: false, error: 'official Claude Code init requires an unexpired OAuth grant' }
+  }
+  const before = `${cred.access_token}\n${cred.refresh_token}`
+  // Repair the alias only. A loose official file must not replace the imported grant.
+  const linked = ensureOfficialCredentialLink(homeDir, { adoptOfficial: false })
+  const after = readWorkerCredentialFile(homeDir)
+  if (
+    `${after?.access_token || ''}\n${after?.refresh_token || ''}` !== before ||
+    needsRefresh(after?.expires_at, Date.now(), 0)
+  ) {
+    return { ok: false, error: 'official Claude Code init requires an unexpired OAuth grant' }
+  }
+  if (!linked.linked) {
+    return { ok: false, error: linked.error || 'official .credentials.json is not the credentials.json symlink' }
+  }
+  return { ok: true, linked: true }
 }
 
 export function prepareClaudeJsonForOfficialInit(homeDir, opts = {}) {
   const { uid, gid } = opts
   const wiped = wipeOfficialFirstUseHome(homeDir, { uid, gid })
   const login = materializeOfficialClaudeCredentials(homeDir, { uid, gid })
-  return { ...wiped, official_login: !!login.wrote, official_login_error: login.error || null }
+  const ready = officialCcNativeReady(homeDir)
+  return {
+    ...wiped,
+    official_login: !!login.linked && ready.ok,
+    official_login_error: ready.ok ? null : ready.error || login.error || null,
+  }
 }
 
 export function officialCcShouldForceRefresh(homeDir, vm = {}) {
@@ -799,44 +951,46 @@ export function buildOfficialCcDockerArgs({
   bridgeUrl,
   prompt = DEFAULT_PLAN_PROMPT,
   vm,
-  routing = {},
 }) {
   const text = String(prompt || '').trim() || DEFAULT_PLAN_PROMPT
   const slash = isOfficialCcSlashPrompt(text)
-  const selected = resolveSlotClaude(vm || { id: vmId }, routing, slotHost(vm || { id: vmId }))
+  const targetVm = vm || { id: vmId }
+  const host = slotHost(targetVm)
+  const userHome = slotHome(targetVm)
+  const userName = slotUser(targetVm)
+  const execUser = resolveOfficialCcExecUser(targetVm, host, uid, gid)
+  const bin = host.bakedKernel ? REMOTE_CRAG_CLAUDE : slotLocalCragClaude(targetVm)
   return slotExecArgv(
-    vm || { id: vmId },
-    [
-      selected.bin,
+    targetVm,
+    wrapOfficialCcNoCoreCmd([
+      bin,
       ...(slash
         ? [text, '--print', '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json', '--verbose']
         : ['-p', text, '--permission-mode', 'bypassPermissions', '--output-format', 'json']),
-      // cli-node drops the first-party identity; the native CLI owns its own.
-      ...(!selected.native ? ['--append-system-prompt', CRS_OFFICIAL_CLI_SYSTEM] : []),
-    ],
+    ]),
     {
-      user: `${uid}:${gid}`,
+      user: execUser,
       env: [
-        'HOME=/home/kincli',
-        'TMPDIR=/home/kincli/.cache/tmp',
+        `HOME=${userHome}`,
+        `USER=${userName}`,
+        `LOGNAME=${userName}`,
+        `TMPDIR=${userHome}/.cache/tmp`,
         `TZ=${timezone}`,
         `LANG=${locale}`,
         `LC_ALL=${locale}`,
-        'PATH=/home/kincli/.local/bin:/usr/bin:/bin',
+        `PATH=${userHome}/.local/bin:/usr/bin:/bin`,
         'CLAUDE_CODE_HOST_REFRESH=1',
         OFFICIAL_CC_MARKER,
-        ...(!selected.native ? [`CLAUDE_CODE_VERSION=${OFFICIAL_CLI_VERSION}`] : []),
         'USER_TYPE=external',
         'CLAUDE_CODE_USE_BEDROCK=0',
         'CLAUDE_CODE_USE_VERTEX=0',
-        'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0',
         'DISABLE_TELEMETRY=1',
         'DO_NOT_TRACK=1',
         'ANTHROPIC_BASE_URL=',
         'ANTHROPIC_API_KEY=',
         'ANTHROPIC_AUTH_TOKEN=',
       ],
-      workdir: '/home/kincli',
+      workdir: userHome,
     },
   )
 }
@@ -919,11 +1073,15 @@ export async function runOfficialCcTurn({
     if (raw && !slash) parsed = JSON.parse(raw)
   } catch {}
   const ok = officialCcTurnSucceeded({ code: finished.code, timedOut: finished.timed_out, raw, slash })
+  const stderrSummary =
+    !ok && !finished.timed_out && !finished.error
+      ? summarizeOfficialCcStderr(readOfficialCcStderrSnippet(errFile), finished.code)
+      : null
   return {
     ok,
     timed_out: !!finished.timed_out,
     code: finished.code,
-    error: finished.error || null,
+    error: finished.error || stderrSummary || null,
     parsed,
     raw_len: raw.length,
   }
@@ -1029,16 +1187,23 @@ export async function runOfficialCcUsage({
 /** Tier (from /api/oauth/profile) and model ids (from /v1/models) via the slot worker. */
 export async function collectOfficialCcAccount(exec, { slotOauth } = {}) {
   const call = slotOauth || (await import('../transport/slot-oauth.mjs')).runSlotOauth
+  const profileStartedAt = Date.now()
   const [profile, models] = await Promise.all([
     call(exec, 'profile', { timeoutMs: 30_000 }),
     call(exec, 'models', { timeoutMs: 30_000 }),
   ])
-  const tier = profile?.ok ? tierFromOauthProfile(profile.body) : null
+  const identity = profile?.ok ? flattenOauthIdentity(profile.body) : null
+  const subscription = profile?.ok ? oauthSubscriptionFromProfile(profile.body, profileStartedAt) : null
+  const tier = subscription?.subscription_type || null
   const list = Array.isArray(models?.body?.data) ? models.body.data : []
   return {
     account_tier: tier,
     subscription_type: tier,
-    rate_limit_tier: profile?.ok ? flattenOauthIdentity(profile.body).rate_limit_tier : null,
+    rate_limit_tier: subscription?.rate_limit_tier || null,
+    subscription_profile: subscription,
+    email: identity?.email || null,
+    account_uuid: identity?.account_uuid || null,
+    org_uuid: identity?.org_uuid || null,
     profile_ok: !!profile?.ok,
     profile_error: profile?.ok ? null : profile?.body?.error?.code || `http_${profile?.status || 0}`,
     available_models: models?.ok ? list.map((m) => String(m?.id || '')).filter(Boolean) : null,
@@ -1077,18 +1242,21 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
   if (!canOfficialCc(credentialModeOfVm(vm))) {
     return { ok: false, error: 'official Claude Code init requires full OAuth' }
   }
-  if (!(hasAccessPresence(vm.claude) || hasRefreshPresence(vm.claude))) {
-    const credFile = path.join(homeDir, '.claude', 'credentials.json')
-    let live = false
-    try {
-      const doc = JSON.parse(fs.readFileSync(credFile, 'utf8'))
-      const oauth = doc.claudeAiOauth && typeof doc.claudeAiOauth === 'object' ? doc.claudeAiOauth : doc
-      live = !!(oauth.accessToken || oauth.access_token || oauth.refreshToken || oauth.refresh_token)
-    } catch {}
-    if (!live) {
-      return { ok: false, error: 'slot has no live OAuth credential' }
-    }
+  const archMismatch = officialCcArchMismatch(projectRoot, vm, rawOpts)
+  if (archMismatch) {
+    const status = writeOfficialCcStatus(homeDir, {
+      status: 'skipped',
+      vm_id: vmId,
+      started_at: startedAt,
+      finished_at: new Date().toISOString(),
+      force,
+      step: 'arch_check',
+      error: archMismatch.error,
+    })
+    return { ok: false, skipped: true, reason: archMismatch.reason, error: status.error, status }
   }
+  const ready = officialCcNativeReady(homeDir)
+  if (!ready.ok) return { ok: false, error: ready.error }
 
   const keepResident = resident !== false && resolveOfficialCcInference(vm, routing) !== 'cli-hop'
   const idleMemory = keepResident
@@ -1157,14 +1325,15 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
       step: 'login',
     })
     const login = materializeOfficialClaudeCredentials(homeDir, { uid, gid })
-    if (!login.wrote) {
+    const linked = officialCcNativeReady(homeDir)
+    if (!login.linked || !linked.ok) {
       const status = writeOfficialCcStatus(homeDir, {
         status: 'error',
         vm_id: vmId,
         started_at: startedAt,
         finished_at: new Date().toISOString(),
         wiped: wiped.wiped,
-        error: login.error || 'failed to materialize official .credentials.json',
+        error: linked.error || login.error || 'failed to materialize official .credentials.json',
       })
       return { ok: false, error: status.error, status }
     }
@@ -1179,25 +1348,28 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
     })
 
     const host = slotHost(vm)
-    const selected = resolveSlotClaude(vm, routing, host)
-    const cliNode = path.join(homeDir, '.kin', path.posix.relative('/home/kincli/.kin', selected.bin))
-    if (!host.bakedKernel && !fs.existsSync(cliNode)) {
+    const bin = host.bakedKernel ? REMOTE_CRAG_CLAUDE : slotLocalCragClaude(vm)
+    const staged = ensureOfficialCcNativeCli(projectRoot, vm, homeDir, { uid, gid })
+    if (!host.bakedKernel && !fs.existsSync(staged)) {
       const status = writeOfficialCcStatus(homeDir, {
         status: 'error',
         vm_id: vmId,
         started_at: startedAt,
         finished_at: new Date().toISOString(),
         wiped: wiped.wiped,
-        error: 'selected Claude CLI missing; sync the selected kernel first',
+        error: 'native Claude Code missing; sync the CRAG package first',
       })
       return { ok: false, error: status.error, status }
     }
     const claudeVersion =
       (
-        await spawnCaptured(['docker', ...slotExecArgv(vm, [selected.bin, '--version'], { user: host.execUser(vm) })], {
-          timeoutMs: 15_000,
-          env: host.dockerEnv() || process.env,
-        })
+        await spawnCaptured(
+          ['docker', ...slotExecArgv(vm, wrapOfficialCcNoCoreCmd([bin, '--version']), { user: host.execUser(vm) })],
+          {
+            timeoutMs: 15_000,
+            env: host.dockerEnv() || process.env,
+          },
+        )
       ).stdout || null
 
     const timezone = vm.timezone || vm.fingerprint?.timezone || 'UTC'
@@ -1239,7 +1411,7 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
       force,
       step: 'usage',
     })
-    const nativeOauth = selected.native ? slotOauth || (await import('../transport/slot-oauth.mjs')).runSlotOauth : null
+    const nativeOauth = slotOauth || (await import('../transport/slot-oauth.mjs')).runSlotOauth
     const usageRun = hello.ok
       ? await runOfficialCcUsage({
           turn,
@@ -1263,8 +1435,20 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
       step: 'profile',
     })
     const account = await collectOfficialCcAccount({ vmId, homeDir, vm }, { slotOauth })
-    if (account.subscription_type) {
-      stats = { ...stats, subscription_type: account.subscription_type, rate_limit_tier: account.rate_limit_tier }
+    if (account.subscription_type || account.email || account.account_uuid || account.org_uuid) {
+      stats = {
+        ...stats,
+        ...(account.subscription_type
+          ? {
+              subscription_type: account.subscription_type,
+              rate_limit_tier: account.rate_limit_tier,
+              subscription_profile: account.subscription_profile,
+            }
+          : {}),
+        ...(account.email ? { email: account.email } : {}),
+        ...(account.account_uuid ? { account_uuid: account.account_uuid } : {}),
+        ...(account.org_uuid ? { org_uuid: account.org_uuid } : {}),
+      }
     }
     let tierSource = null
     if (account.account_tier) {
@@ -1469,6 +1653,23 @@ export function scheduleOfficialCcBootstrap(opts = {}) {
   const config = normalizeOfficialCcConfig(opts.config || loadOfficialCcConfig(opts.routingFile))
   if (config.enabled === false && opts.manual !== true) {
     return { scheduled: false, reason: 'disabled' }
+  }
+  const archMismatch = officialCcArchMismatch(opts.projectRoot, target, opts)
+  if (archMismatch && opts.manual !== true) {
+    if (opts.projectRoot && target) {
+      try {
+        writeOfficialCcStatus(officialCcHome(opts.projectRoot, vmId), {
+          status: 'skipped',
+          vm_id: vmId,
+          started_at: new Date().toISOString(),
+          finished_at: new Date().toISOString(),
+          force: opts.force !== false,
+          step: 'arch_check',
+          error: archMismatch.error,
+        })
+      } catch {}
+    }
+    return { scheduled: false, reason: archMismatch.reason, error: archMismatch.error }
   }
   const merged = applyOfficialCcConfig({ ...opts, config }, config)
   const current = running.get(vmId)

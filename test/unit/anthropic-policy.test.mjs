@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { validateToolChoice } from '../../src/lib/protocol/model-policy.mjs'
 import {
   prepareAnthropicRequest,
   stripInvalidThinkingBlocks,
@@ -395,6 +396,123 @@ test('thinking forces temperature=1 and drops top_p/top_k', () => {
   assert.equal(left.temperature, 0.2)
 })
 
+test('between_tools thinking locks sampling the same way adaptive does', () => {
+  const body = prepareAnthropicRequest({
+    model: 'claude-sonnet-5-5',
+    thinking: { type: 'between_tools' },
+    temperature: 0,
+    top_p: 0.5,
+    top_k: 40,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  })
+  assert.equal(body.temperature, 1)
+  assert.equal(body.top_p, undefined)
+  assert.equal(body.top_k, undefined)
+})
+
+test('a requires_adaptive model locks sampling even with no thinking field', () => {
+  const body = prepareAnthropicRequest({
+    model: 'claude-opus-5-5',
+    temperature: 0.7,
+    top_p: 0.9,
+    top_k: 40,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  })
+  assert.equal(body.temperature, 1)
+  assert.equal(body.top_p, undefined)
+  assert.equal(body.top_k, undefined)
+})
+
+test('out-of-range sampling values are corrected, not forwarded', () => {
+  const high = alignSamplingWithThinking({ model: 'claude-sonnet-5', temperature: 2.5, top_p: 7 })
+  assert.equal(high.temperature, 1)
+  assert.equal(high.top_p, 1)
+  const low = alignSamplingWithThinking({ model: 'claude-sonnet-5', temperature: -1, top_p: -0.5 })
+  assert.equal(low.temperature, 0)
+  assert.equal(low.top_p, 0)
+  const counts = alignSamplingWithThinking({ model: 'claude-sonnet-5', top_k: -1 })
+  assert.equal(counts.top_k, undefined)
+  assert.equal(alignSamplingWithThinking({ model: 'claude-sonnet-5', top_k: 12.7 }).top_k, 12)
+})
+
+test('non-numeric sampling values are dropped so OAuth defaults refill them', () => {
+  const body = prepareAnthropicRequest({
+    model: 'claude-sonnet-5',
+    thinking: { type: 'disabled' },
+    temperature: 'abc',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  })
+  assert.equal(body.temperature, 1)
+  const numeric = alignSamplingWithThinking({ model: 'claude-sonnet-5', temperature: '0.5', top_p: '0.25' })
+  assert.equal(numeric.temperature, 0.5)
+  assert.equal(numeric.top_p, 0.25)
+  const dropped = alignSamplingWithThinking({ model: 'claude-sonnet-5', temperature: null, top_p: '' })
+  assert.equal(Object.hasOwn(dropped, 'temperature'), false)
+  assert.equal(Object.hasOwn(dropped, 'top_p'), false)
+})
+
+test('legal sampling survives when thinking is off', () => {
+  const body = prepareAnthropicRequest({
+    model: 'claude-sonnet-5',
+    thinking: { type: 'disabled' },
+    temperature: 0.2,
+    top_p: 0.8,
+    top_k: 10,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  })
+  assert.equal(body.temperature, 0.2)
+  assert.equal(body.top_p, 0.8)
+  assert.equal(body.top_k, 10)
+})
+
+test('effort alone keeps the caller sampling on adaptive models; adaptive thinking still locks it', () => {
+  // Opus 4.6 / Sonnet 4.6: an omitted `thinking` means no thinking, so temperature / top_p stay valid.
+  for (const model of ['claude-sonnet-4-6', 'claude-opus-4-6']) {
+    const effortOnly = alignSamplingWithThinking({
+      model,
+      output_config: { effort: 'high' },
+      temperature: 0.7,
+      top_p: 0.9,
+    })
+    assert.equal(Object.hasOwn(effortOnly, 'thinking'), false, model)
+    assert.equal(effortOnly.temperature, 0.7, model)
+    assert.equal(effortOnly.top_p, 0.9, model)
+
+    const adaptive = alignSamplingWithThinking({
+      model,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'high' },
+      temperature: 0.7,
+      top_p: 0.9,
+    })
+    assert.equal(adaptive.temperature, 1, model)
+    assert.equal(Object.hasOwn(adaptive, 'top_p'), false, model)
+  }
+})
+
+test('a drop retry sends no sampling instead of pinning temperature=1', () => {
+  const locked = { model: 'claude-opus-5-5', thinking: { type: 'adaptive' }, temperature: 1, top_p: 0.9, top_k: 40 }
+  const stripped = alignSamplingWithThinking(locked, { drop: true })
+  assert.equal(Object.hasOwn(stripped, 'temperature'), false)
+  assert.equal(Object.hasOwn(stripped, 'top_p'), false)
+  assert.equal(Object.hasOwn(stripped, 'top_k'), false)
+  // Thinking is a separate concern; a sampling refusal must not disturb it.
+  assert.deepEqual(stripped.thinking, { type: 'adaptive' })
+})
+
+test('dropSampling keeps the OAuth defaults from refilling temperature', () => {
+  const request = () => ({
+    model: 'claude-opus-5-5',
+    temperature: 0.7,
+    max_tokens: 1024,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  })
+  assert.equal(prepareAnthropicRequest(request()).temperature, 1)
+  const dropped = prepareAnthropicRequest(request(), { dropSampling: true })
+  assert.equal(Object.hasOwn(dropped, 'temperature'), false)
+  assert.equal(dropped.thinking?.type, 'adaptive')
+})
+
 test('sanitize is a no-op when the body has no context_management', () => {
   const body = { model: 'claude-haiku-4-5', messages: [] }
   assert.equal(sanitizeAnthropicBodyForBetaTokens(body, ''), body)
@@ -746,6 +864,23 @@ test('third-party Hermes body is rewritten before the upstream hop', () => {
   assert.match(result.body.messages[0].content, /Hermes Agent/)
 })
 
+test('a forced native web search keeps its declared provider tool name', () => {
+  const search = { type: 'web_search_20250305', name: 'web_search', max_uses: 8 }
+  const choice = { type: 'tool', name: 'web_search' }
+  const { body, reverse } = toStandardAnthropicBody({
+    model: 'claude-sonnet-5',
+    max_tokens: 128,
+    messages: [{ role: 'user', content: 'Search the web' }],
+    thinking: { type: 'disabled' },
+    tools: [search],
+    tool_choice: choice,
+  })
+  assert.deepEqual(body.tools, [search])
+  assert.deepEqual(body.tool_choice, choice)
+  assert.deepEqual(reverse, {})
+  assert.doesNotThrow(() => validateToolChoice(body))
+})
+
 test('official Claude Code tool names stay, stray mcp_ names do not', () => {
   const result = scrubUpstreamClientBody(
     {
@@ -759,6 +894,35 @@ test('official Claude Code tool names stay, stray mcp_ names do not', () => {
   assert.equal(result.body.messages[0].content[0].name, 'Bash')
   assert.equal(result.reverse.mcp__filesystem_read, 'mcp_filesystem_read')
   assert.equal(result.reverse.Bash, undefined)
+})
+
+test('native client scrub shares untouched blocks without modifying tool history', () => {
+  const text = { type: 'text', text: 'retain content' }
+  const schema = { type: 'object' }
+  const body = {
+    tools: [{ name: 'lookup', input_schema: schema }],
+    messages: [
+      { role: 'user', content: [text] },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_pair', name: 'lookup', input: {} }] },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_pair',
+            content: [{ type: 'tool_reference', tool_name: 'lookup' }],
+          },
+        ],
+      },
+    ],
+  }
+  const original = structuredClone(body)
+  const optimized = scrubUpstreamClientBody(body, { shareUnchanged: true })
+  assert.deepEqual(optimized, scrubUpstreamClientBody(original))
+  assert.deepEqual(body, original)
+  assert.equal(optimized.body.messages[0].content[0], text)
+  assert.equal(optimized.body.tools[0].input_schema, schema)
+  assert.deepEqual(optimized.reverse, { mcp__lookup: 'lookup' })
 })
 
 test('#953 third-party scrub rewrites tool_reference inside tool_result history', () => {
@@ -794,6 +958,97 @@ test('#953 third-party scrub rewrites tool_reference inside tool_result history'
   assert.equal(result.body.messages[0].content[0].name, 'mcp__ToolSearch')
   assert.equal(result.body.messages[1].content[0].content[0].tool_name, 'mcp__WebSearch')
   assert.equal(result.reverse.mcp__WebSearch, 'WebSearch')
+})
+
+test('third-party tool additions and removals follow the declared tool name', () => {
+  const body = {
+    tools: [{ name: 'lookup_doc', input_schema: { type: 'object' } }],
+    messages: [
+      { role: 'user', content: 'lookup' },
+      {
+        role: 'system',
+        content: ['tool_addition', 'tool_removal'].map((type) => ({
+          type,
+          tool: { type: 'tool_reference', name: 'lookup_doc' },
+        })),
+      },
+    ],
+  }
+  const normalized = toStandardAnthropicBody(body).body
+  assert.equal(normalized.tools[0].name, 'mcp__lookup_doc')
+  assert.deepEqual(
+    normalized.messages[1].content.map((block) => block.tool.name),
+    ['mcp__lookup_doc', 'mcp__lookup_doc'],
+  )
+  assert.deepEqual(
+    body.messages[1].content.map((block) => block.tool.name),
+    ['lookup_doc', 'lookup_doc'],
+  )
+  // V5: non-official tool names are STILL rewritten even when official: true.
+  const officialNonCc = toStandardAnthropicBody(body, { official: true }).body
+  assert.equal(officialNonCc.tools[0].name, 'mcp__lookup_doc')
+  assert.deepEqual(
+    officialNonCc.messages[1].content.map((block) => block.tool.name),
+    ['mcp__lookup_doc', 'mcp__lookup_doc'],
+  )
+  // Verified official PascalCase CC built-ins stay untouched when official: true.
+  const officialBody = {
+    tools: [{ name: 'Read', input_schema: { type: 'object' } }],
+    messages: [
+      { role: 'user', content: 'read' },
+      {
+        role: 'system',
+        content: ['tool_addition', 'tool_removal'].map((type) => ({
+          type,
+          tool: { type: 'tool_reference', name: 'Read' },
+        })),
+      },
+    ],
+  }
+  assert.deepEqual(toStandardAnthropicBody(officialBody, { official: true }).body.messages[1], officialBody.messages[1])
+})
+
+test('inline tool_addition tool_definition renames definition.name, scrubs description, and aligns tool_choice/tool_use', () => {
+  const body = {
+    model: 'claude-opus-5-5',
+    tool_choice: { type: 'tool', name: 'lookup_inline' },
+    messages: [
+      {
+        role: 'system',
+        content: [
+          {
+            type: 'tool_addition',
+            tool: {
+              type: 'tool_definition',
+              definition: {
+                name: 'lookup_inline',
+                description: 'OpenCode inline lookup helper',
+                input_schema: { type: 'object', properties: {} },
+              },
+            },
+          },
+        ],
+      },
+      { role: 'user', content: 'run lookup' },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 't1', name: 'lookup_inline', input: {} }],
+      },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] },
+      {
+        role: 'system',
+        content: [{ type: 'tool_removal', tool: { type: 'tool_reference', name: 'lookup_inline' } }],
+      },
+    ],
+  }
+  const { body: out, reverse } = toStandardAnthropicBody(body)
+  assert.equal(out.messages[0].role, 'system')
+  assert.equal(out.messages[0].content[0].tool.definition.name, 'mcp__lookup_inline')
+  assert.doesNotMatch(out.messages[0].content[0].tool.definition.description, /OpenCode/i)
+  assert.equal(out.tool_choice.name, 'mcp__lookup_inline')
+  assert.equal(out.messages[2].content[0].name, 'mcp__lookup_inline')
+  assert.equal(out.messages[4].content[0].tool.name, 'mcp__lookup_inline')
+  assert.equal(reverse.mcp__lookup_inline, 'lookup_inline')
 })
 
 test('#953 client-supplied mcp__ names in tool_reference stay unchanged', () => {
@@ -1049,4 +1304,49 @@ test('already-Claude image blocks and unusable image_url parts pass through', ()
   })
   assert.deepEqual(body.messages[0].content[0], { type: 'image', source })
   assert.deepEqual(body.messages[0].content[1], { type: 'image_url', image_url: {} })
+})
+
+test('stripInvalidThinkingBlocks deduplicates byte-identical thinking blocks inside one assistant turn', () => {
+  const sigA = 'A'.repeat(48)
+  const sigB = 'B'.repeat(48)
+  const dupThinking = { type: 'thinking', thinking: 'step 1', signature: sigA }
+  const secondThinking = { type: 'thinking', thinking: 'step 2', signature: sigB }
+  const dupRedacted = { type: 'redacted_thinking', data: 'encrypted-blob-1' }
+  const tool = { type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'ls' } }
+
+  for (const preserveThinkingBlocks of [true, false]) {
+    const out = stripInvalidThinkingBlocks(
+      {
+        model: 'claude-opus-5',
+        thinking: { type: 'adaptive' },
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'go' }] },
+          {
+            role: 'assistant',
+            content: [dupThinking, { ...dupThinking }, secondThinking, dupRedacted, { ...dupRedacted }, tool],
+          },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'ok' }] },
+          { role: 'assistant', content: [{ ...dupThinking }, { type: 'text', text: 'done' }] },
+        ],
+      },
+      { preserveThinkingBlocks },
+    )
+    assert.deepEqual(
+      out.messages[1].content.map((b) => [b.type, b.signature || b.data || b.id]),
+      preserveThinkingBlocks
+        ? [
+            ['thinking', sigA],
+            ['thinking', sigB],
+            ['redacted_thinking', 'encrypted-blob-1'],
+            ['tool_use', 'toolu_1'],
+          ]
+        : [
+            ['thinking', sigA],
+            ['thinking', sigB],
+            ['tool_use', 'toolu_1'],
+          ],
+    )
+    // A later assistant turn is deduplicated independently, never stripped against earlier turns.
+    assert.equal(out.messages[3].content[0].signature, sigA)
+  }
 })

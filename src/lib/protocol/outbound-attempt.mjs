@@ -13,7 +13,8 @@ import {
   alignSamplingWithThinking,
   modelSupportsMidConversationSystem,
 } from './anthropic-policy.mjs'
-import { liftMidConversationSystemMessages, promoteContentToBlocks } from './sanitize.mjs'
+import { liftMidConversationSystemMessages, mergeConsecutiveAnthropicMessages } from './sanitize.mjs'
+import { extractThirdPartySystemMessages, placeSystemTextInHistory } from './third-party-system.mjs'
 import { applyThinkingDisplay, thinkingDisplayMode } from './thinking.mjs'
 import { ensureOutputConfigSchema } from './request-rectifier.mjs'
 import {
@@ -38,6 +39,7 @@ import {
   ccEntrypointFromRouting,
 } from '../identity/crs-persona.mjs'
 import { sealClaudeCodeCch } from '../identity/cch.mjs'
+import { resolveZeroBillingConfig } from '../identity/persona-template.mjs'
 import {
   CRS_OFFICIAL_AGENT_PROMPT,
   CRS_AGENT_EXPANSION,
@@ -46,11 +48,11 @@ import {
 import {
   applyMessageBreakpoints,
   DEFAULT_CACHE_TTL,
-  enforceCacheTtlOrder,
+  fillMissingCacheTtl,
   normalizeCacheTtl,
   listCacheMarkers,
-  stripIllegalCacheControlFields,
-  validateCacheBreakpoints,
+  materializeAutomaticCache,
+  repairCacheBreakpoints,
 } from './cache-ttl.mjs'
 import { apiKeyBetaHeader, setupTokenBetaHeader } from './claude-code-betas.mjs'
 
@@ -61,19 +63,30 @@ import { applyEagerToolStreaming } from './eager-tool-streaming.mjs'
 
 export const INFERENCE_UA = 'kin-inference/1.0'
 
-const CLI_IDENTITY = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const AGENT_SDK_IDENTITY = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const ZERO_BILLING_PROMPT_RE = /\b(?:prompt|prompt_version)=</i
+
+function hasZeroBillingPrompt(text, routing = null) {
+  const s = String(text || '')
+  if (!/^x-anthropic-billing-header/i.test(s.trim())) return false
+  if (ZERO_BILLING_PROMPT_RE.test(s)) return true
+  const customKey = routing ? resolveZeroBillingConfig(routing?.compatibility).key : null
+  if (!customKey || customKey === 'prompt' || customKey === 'prompt_version') return false
+  const escaped = customKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`\\b${escaped}=`, 'i').test(s)
+}
 
 function systemBlockText(block) {
   if (typeof block === 'string') return block
   return String(block?.text || '')
 }
 
-export function isCliOwnedSystemText(text) {
+export function isCliOwnedSystemText(text, routing = null) {
   const t = String(text || '').trim()
   if (!t) return true
-  if (/^x-anthropic-billing-header/i.test(t)) return !/prompt_version=</.test(t)
+  if (/^x-anthropic-billing-header/i.test(t)) return !hasZeroBillingPrompt(t, routing)
   if (t.startsWith('# Environment')) return true
-  if (t === CLI_IDENTITY || t === CRS_OFFICIAL_SYSTEM || t === CRS_OFFICIAL_AGENT_IDENTITY) return true
+  if (t === AGENT_SDK_IDENTITY || t === CRS_OFFICIAL_SYSTEM || t === CRS_OFFICIAL_AGENT_IDENTITY) return true
   if (t === CRS_COMPACT_IDENTITY || t === CRS_OFFICIAL_CLI_SYSTEM) return true
   if (t.startsWith('You are Claude Code')) return true
   // Agent / expansion stay as leftover so wrap CLI identity/zero can still carry 官方完整提示词.
@@ -271,31 +284,39 @@ export function prepareCliPersonaInput(body, preset) {
   return out
 }
 
-/** CLI needs a block marker: project automatic caching onto the current message tail. */
-function materializeAutomaticCache(body) {
-  validateCacheBreakpoints(body)
-  const { cache_control: control, ...out } = body
-  const messages = Array.isArray(body.messages) ? body.messages : []
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i]
-    if (!message || typeof message !== 'object') continue
-    // Supported mid-conversation system turns are also in the cache prefix.
-    // Skipping them could put this 5m marker before their explicit 1h marker.
-    const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content
-    if (!Array.isArray(content)) continue
-    for (let j = content.length - 1; j >= 0; j--) {
-      const block = content[j]
-      if (!block || ['thinking', 'redacted_thinking'].includes(block.type)) continue
-      // An explicit tail policy already caches the entire eligible prefix.
-      if (block.cache_control != null) return out
-      const next = content.slice()
-      next[j] = { ...block, cache_control: { ...control } }
-      out.messages = messages.slice()
-      out.messages[i] = { ...message, content: next }
-      return out
+/**
+ * Relocate third-party `messages[].role === 'system'` (or `developer`) text turns into
+ * the first user turn so CRAG V4 never forwards raw third-party system prose and
+ * cli-hop never lifts them back into top-level `system[]`.
+ *
+ * Non-text protocol blocks (`tool_addition`, `tool_removal`, `tool_reference`, etc.) and
+ * turn controls (`output_config`, `clear_at`, `cache_control`) MUST stay in place on their
+ * `role: "system"` message — Anthropic 400s if `tool_addition`/`tool_removal` land in `user`.
+ */
+export function foldThirdPartyRoleSystemMessages(body) {
+  if (!body || typeof body !== 'object' || !Array.isArray(body.messages) || !body.messages.length) return body
+  const { moved, movedAt, messages: kept, changed } = extractThirdPartySystemMessages(body.messages)
+  if (!changed) return body
+  // Each text block rejoins the user turn before its system turn (see placeSystemTextInHistory),
+  // so a reminder added later never rewrites messages[0] and the cached prefix only grows.
+  const placed = placeSystemTextInHistory(kept, moved, movedAt)
+  const merged = mergeConsecutiveAnthropicMessages(placed.messages, { preserveConsecutiveSystem: true })
+  if (placed.lead.length) {
+    const firstUser = merged.findIndex((m) => m?.role === 'user')
+    if (firstUser >= 0) {
+      const target = merged[firstUser]
+      const content =
+        typeof target.content === 'string'
+          ? [...placed.lead, { type: 'text', text: target.content }]
+          : Array.isArray(target.content)
+            ? [...placed.lead, ...target.content]
+            : placed.lead
+      merged[firstUser] = { ...target, content }
+    } else {
+      merged.unshift({ role: 'user', content: placed.lead })
     }
   }
-  return out
+  return { ...body, messages: merged }
 }
 
 /**
@@ -318,19 +339,42 @@ export function prepareCliHopBody(
     cacheTtl = DEFAULT_CACHE_TTL,
     requestContext = null,
     preserveSystem = false,
+    preserveCacheTtl = false,
     preserveThinkingBlocks = false,
     preserveCallerEnvironment = false,
     autoCompactWindow = null,
     routing = null,
-    outboundShape = null,
     personaPreset = null,
+    officialTraffic = null,
   } = {},
 ) {
   if (requestContext?.purpose === 'auto_mode_classifier') return prepareClassifierBody(canonicalBody, { stream })
   validateBetweenToolsThinking(canonicalBody)
-  // official_303 lean: renderOfficial303Body owns system, role=system placement and markers.
-  const lean = outboundShape === 'lean' && !requestContext
-  if (preserveSystem) validateCacheBreakpoints(canonicalBody)
+  // Third-party caller role=system turns (leading or mid-conversation) must fold into
+  // messages[0] BEFORE officialMessagesBody or liftMidConversationSystemMessages can lift
+  // them into system[] (V9). Skip when already gateway-shaped by applyCrsUnofficialPersona
+  // (handler already folded caller role=system beforehand; remaining role=system turns are
+  // gateway-rendered Environment/reminder blocks).
+  const prePreparedZero =
+    personaPreset === 'zero' ||
+    (personaPreset == null &&
+      Array.isArray(canonicalBody.system) &&
+      canonicalBody.system.some((block) => hasZeroBillingPrompt(textOf(block), routing)))
+  const preShaped =
+    !prePreparedZero &&
+    (personaPreset != null ||
+      (Array.isArray(canonicalBody.system) &&
+        canonicalBody.system.some((block) => textOf(block).trim() === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')))
+  if (officialTraffic === false && !preserveSystem && !preShaped && !prePreparedZero) {
+    canonicalBody = foldThirdPartyRoleSystemMessages(canonicalBody)
+  }
+  if (preserveSystem) {
+    canonicalBody = repairCacheBreakpoints(canonicalBody, {
+      limit: 4,
+      fallbackTtl: cacheTtl,
+      fillMissing: false,
+    })
+  }
   let body = officialMessagesBody(canonicalBody, { stream, preserveContentShape: true })
   const windowTokens = Number(autoCompactWindow)
   if (Number.isInteger(windowTokens) && windowTokens >= 100_000 && windowTokens <= 1_000_000) {
@@ -344,18 +388,21 @@ export function prepareCliHopBody(
     personaPreset === 'zero' ||
     (personaPreset == null &&
       Array.isArray(body.system) &&
-      body.system.some(
-        (block) => /^x-anthropic-billing-header/i.test(textOf(block)) && /prompt_version=</.test(textOf(block)),
-      ))
+      body.system.some((block) => hasZeroBillingPrompt(textOf(block), routing)))
   // Zero may forward a caller's boundary literal; it must keep zero's fallback
   // policy rather than trigger the official template/tool-marker policy.
+  // Mode 1 (`official`, default) omits dynamic_boundary when harness/guidance are off,
+  // so recognize its gateway-rendered [billing, CLI_IDENTITY] prefix too.
   const shaped =
     !preparedZero &&
     (personaPreset != null ||
       (Array.isArray(body.system) &&
-        body.system.some((block) => textOf(block).trim() === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')))
+        (body.system.some((block) => textOf(block).trim() === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__') ||
+          (body.system.length === 2 &&
+            /^x-anthropic-billing-header:/i.test(textOf(body.system[0])) &&
+            textOf(body.system[1]).trim() === CRS_OFFICIAL_CLI_SYSTEM))))
   if (!preserveSystem) {
-    if (!lean && !shaped && !preparedZero) {
+    if (!shaped && !preparedZero) {
       const leftover = stripCliOwnedSystem(body.system, { preserveCallerEnvironment })
       if (leftover == null) delete body.system
       else body.system = leftover
@@ -364,8 +411,8 @@ export function prepareCliHopBody(
     body = stabilizeMessageBudgets(body)
   }
   // cli-node sends mid-conversation-system. Only models that reject the role need the lift.
-  if (!lean && !modelSupportsMidConversationSystem(body.model)) body = liftMidConversationSystemMessages(body)
-  if (!preserveSystem && !lean) body = collapseSystemBudgetReminders(body)
+  if (!modelSupportsMidConversationSystem(body.model)) body = liftMidConversationSystemMessages(body)
+  if (!preserveSystem) body = collapseSystemBudgetReminders(body)
 
   // Native cli-node applies model policy and the medium effort default.
   // Explicit sampling fields stay omitted or present exactly as the caller sent them.
@@ -374,20 +421,22 @@ export function prepareCliHopBody(
   body = stripInvalidThinkingBlocks(body, { preserveThinkingBlocks })
   body = ensureOutputConfigSchema(body)
 
-  if (preparedZero && !lean && !preserveSystem && !requestContext && body.cache_control != null) {
+  if (preparedZero && !preserveSystem && !requestContext && body.cache_control != null) {
+    // Auto-repair non-conforming caller markers before materializing automatic cache.
+    body = repairCacheBreakpoints(body, { limit: 4, fallbackTtl: cacheTtl, fillMissing: false })
     body = materializeAutomaticCache(body)
   } else if (Object.prototype.hasOwnProperty.call(body, 'cache_control')) {
     delete body.cache_control
   }
   if (!requestContext) {
-    if (!lean && !shaped && !preparedZero) {
+    if (!shaped && !preparedZero) {
       body = { ...body, system: officialSystemTemplate(body.system, cacheTtl) }
       body.messages = officialMessageMarker(body.messages, cacheTtl)
     }
     // Zero owns its system layout, but does not assemble message breakpoints.
     // Only supply a fallback when the caller has no explicit cache policy:
     // preserving existing markers also preserves their budget and TTL order.
-    const zeroFallback = preparedZero && !lean && !shaped && !preserveSystem
+    const zeroFallback = preparedZero && !shaped && !preserveSystem
     if (zeroFallback) {
       const hasMarker = (node) => node?.cache_control != null
       const hasCallerMarkers =
@@ -402,9 +451,12 @@ export function prepareCliHopBody(
     if (Array.isArray(body.tools)) {
       body = { ...body, tools: stripToolCacheControl(body.tools, { preserveCacheControl: zeroFallback }) }
     }
+    // Rewritten hops fill omitted TTLs from the configured default so an
+    // unmarked ttl does not fall back to implicit 5m and shorten later anchors.
+    if (!preserveSystem && !preserveCacheTtl) body = fillMissingCacheTtl(body, cacheTtl)
     // Assembled official templates own their system markers, not the growing
     // conversation. Fill missing message anchors without moving caller markers.
-    const shapedFallback = shaped && !lean && !preserveSystem
+    const shapedFallback = shaped && !preserveSystem
     if (shapedFallback) {
       const markers = listCacheMarkers(body)
       if (!markers.some((marker) => marker.section === 'messages')) {
@@ -438,7 +490,9 @@ export function prepareCliHopBody(
     }
   }
   const prepared = applyEagerToolStreaming(body, routing)
-  return preserveSystem ? prepared : enforceCacheTtlOrder(prepared, cacheTtl)
+  return preserveSystem
+    ? prepared
+    : repairCacheBreakpoints(prepared, { limit: 4, fallbackTtl: cacheTtl, fillMissing: false })
 }
 
 export function prepareOutboundAttempt({
@@ -473,6 +527,7 @@ export function prepareOutboundAttempt({
   firstUserIdentity = '',
   authScheme,
   credentialMode,
+  dropSampling = false,
 } = {}) {
   const inferenceOnly = isAnySetupTokenMode(credentialMode) || isApiKeyMode(credentialMode)
   const keepCallerSession = officialClient === true || (officialClient == null && !unofficial)
@@ -498,8 +553,9 @@ export function prepareOutboundAttempt({
       extractCallerSession({ inbound, body: canonicalBody, headers: reqHeaders }),
       sessionContext,
     )
+  const isClassifier = requestContext?.purpose === 'auto_mode_classifier'
   let identified = applyCrsIdentityReplace(
-    officialMessagesBody(canonicalBody, { stream }),
+    officialMessagesBody(canonicalBody, { stream, preserveConsecutiveUser: isClassifier }),
     identity,
     inbound,
     reqHeaders,
@@ -514,8 +570,7 @@ export function prepareOutboundAttempt({
   if (stampOwnedBilling) {
     identified = stampBillingPromptId(identified, sessionId, firstUserText)
   }
-  if (requestContext?.purpose === 'auto_mode_classifier')
-    return { body: prepareClassifierBody(identified, { stream }), toolNames: {} }
+  if (isClassifier) return { body: prepareClassifierBody(identified, { stream }), toolNames: {} }
   // Official Claude Code places its own breakpoints; adding ours would shift the
   // prefix it already caches.
   let cleaned = prepareAnthropicRequest(identified, {
@@ -525,9 +580,14 @@ export function prepareOutboundAttempt({
     cacheTtl: cacheTtl || undefined,
     inbound,
     preserveThinkingBlocks,
+    dropSampling,
   })
-  cleaned = stripIllegalCacheControlFields(cleaned)
-  cleaned = enforceCacheTtlOrder(cleaned, cacheTtl || DEFAULT_CACHE_TTL)
+  cleaned = repairCacheBreakpoints(cleaned, {
+    limit: cacheControlLimit,
+    fallbackTtl: cacheTtl || DEFAULT_CACHE_TTL,
+    fillMissing: !keepCallerSession,
+    stripExtraFields: true,
+  })
   const scrubbed = scrubUpstreamClientBody(cleaned, {
     official: !unofficial,
     rewriteTools: toolNameRewrite !== false,
@@ -541,7 +601,13 @@ export function prepareOutboundAttempt({
   return { body: tools.body, toolNames }
 }
 
-export function prepareOutboundHeaders(reqHeaders, homeDir, identity, model, { credentialMode, want1m, routing } = {}) {
+export function prepareOutboundHeaders(
+  reqHeaders,
+  homeDir,
+  identity,
+  model,
+  { credentialMode, want1m, routing, officialTraffic = false } = {},
+) {
   if (isAnySetupTokenMode(credentialMode) || isApiKeyMode(credentialMode)) {
     return {
       'user-agent': INFERENCE_UA,
@@ -549,7 +615,10 @@ export function prepareOutboundHeaders(reqHeaders, homeDir, identity, model, { c
       'anthropic-beta': isApiKeyMode(credentialMode) ? apiKeyBetaHeader('') : setupTokenBetaHeader(model),
     }
   }
-  const headers = resolveCrsHeaders(reqHeaders, homeDir, identity, model, { want1m: want1m === true })
+  const headers = resolveCrsHeaders(reqHeaders, homeDir, identity, model, {
+    want1m: want1m === true,
+    officialTraffic: officialTraffic === true,
+  })
   // Slot identity supplies the version; the saved protocol setting owns the entrypoint.
   headers['user-agent'] = officialClaudeCliUa(headers['user-agent'], ccEntrypointFromRouting(routing))
   return headers
@@ -572,6 +641,7 @@ export function prepareOutboundEnvelope({
   reqHeaders = {},
   homeDir = '',
   officialClient,
+  officialTraffic,
   sessionId,
   accountId = '',
   boundSessionId = '',
@@ -590,7 +660,14 @@ export function prepareOutboundEnvelope({
   authScheme,
   credentialMode,
   want1m,
+  dropSampling = false,
 } = {}) {
+  const verifiedOfficial =
+    typeof officialTraffic === 'boolean'
+      ? officialTraffic
+      : typeof officialClient === 'boolean'
+        ? officialClient
+        : unofficial === false
   const prepared = prepareOutboundAttempt({
     requestContext,
     canonicalBody,
@@ -623,6 +700,7 @@ export function prepareOutboundEnvelope({
     firstUserIdentity,
     authScheme,
     credentialMode,
+    dropSampling,
   })
   const headers = {
     ...prepareOutboundHeaders(
@@ -634,6 +712,7 @@ export function prepareOutboundEnvelope({
         credentialMode,
         routing,
         want1m: want1m === true || hasClaudeCode1mSuffix(inbound?.model) || hasClaudeCode1mSuffix(canonicalBody?.model),
+        officialTraffic: verifiedOfficial,
       },
     ),
   }

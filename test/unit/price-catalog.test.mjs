@@ -106,6 +106,19 @@ test('layer precedence: override provider/model > provider/* > */model > models.
   assert.equal(resolvePrice(id).source, 'override')
 })
 
+test('Ultrafast price overrides are resolved independently of the builtin promotion', () => {
+  const model = 'gpt-6.2-sol'
+  const during = Date.parse('2027-03-01T07:59:59.999Z')
+  assert.equal(resolvePrice(model, during).price.modes.ultrafast.output, 30)
+  assert.equal(resolvePrice(model, during + 1).price.modes.ultrafast.output, 60)
+  assert.equal(setPriceOverride(`openai/${model}`, FULL).ok, true)
+  assert.equal(resolvePrice(model, during).mode_sources.ultrafast, 'builtin')
+  assert.equal(resolvePrice(model, during).price.modes.ultrafast.output, 30)
+  assert.equal(setPriceOverride(`openai/${model}`, { ...FULL, modes: { ultrafast: FULL } }).ok, true)
+  assert.equal(resolvePrice(model, during + 1).mode_sources.ultrafast, 'override')
+  assert.equal(resolvePrice(model, during + 1).price.modes.ultrafast.output, FULL.output)
+})
+
 test('a provider/* override on a dated id keeps the canonical model builtin fast mode', () => {
   assert.equal(setPriceOverride('anthropic/*', FULL).ok, true)
   const hit = resolvePrice('claude-opus-5-5-20261001')
@@ -180,6 +193,18 @@ test('Claude missing 1h cache write fills 2× input', async () => {
   assert.equal(r.source, 'models.dev')
   assert.equal(r.price.cache_5m, 2.5)
   assert.equal(r.price.cache_1h, 4)
+})
+
+test('Mythos 5.2 has its own price row matching Fable 5.2', () => {
+  const fable = resolvePrice('claude-fable-5-2')
+  for (const model of ['claude-mythos-5-2', 'claude-mythos-5.2', 'anthropic/claude-mythos-5.2[1m]']) {
+    const resolved = resolvePrice(model)
+    assert.equal(resolved.id, 'claude-mythos-5-2')
+    assert.deepEqual(resolved.price, fable.price)
+  }
+  assert.equal(setPriceOverride('anthropic/claude-mythos-5-2', FULL).ok, true)
+  assert.deepEqual(resolvePrice('claude-mythos-5.2').price, { ...FULL, per_call: fable.price.per_call })
+  assert.deepEqual(resolvePrice('claude-fable-5-2').price, fable.price)
 })
 
 test('claude-fable-5.1 resolves to claude-fable-5-1 with $0.25 read', () => {
@@ -257,6 +282,66 @@ test('validatePrice fills optional cache writes', () => {
   assert.equal(o.ok, true)
   assert.equal(o.price.cache_5m, 0)
   assert.equal(o.price.cache_1h, 0)
+  const g = validatePrice(
+    { input: 2, output: 12, cache_read: 0.2, tiers: [{ above: 200_000, input: 4, output: 18, cache_read: 0.4 }] },
+    { platform: 'google' },
+  )
+  assert.equal(g.ok, true)
+  assert.equal(g.price.cache_5m, 2)
+  assert.equal(g.price.cache_1h, 2)
+  assert.equal(g.price.tiers[0].cache_5m, 4)
+  assert.equal(g.price.tiers[0].cache_1h, 4)
+  const gExplicit = validatePrice({ input: 2, output: 12, cache_read: 0.2, cache_5m: 0.5 }, { platform: 'google' })
+  assert.equal(gExplicit.price.cache_5m, 0.5)
+  assert.equal(gExplicit.price.cache_1h, 0.5)
+})
+
+test('Gemini cache writes bill at 1× input in the builtin and models.dev layers', async () => {
+  const builtin = resolvePrice('gemini-4-hydrogen')
+  assert.equal(builtin.source, 'builtin')
+  assert.equal(builtin.price.cache_5m, 0.5)
+  assert.equal(builtin.price.cache_1h, 0.5)
+  const longTier = resolvePrice('gemini-4-neon').price.tiers[0]
+  assert.equal(longTier.cache_5m, 4)
+  assert.equal(longTier.cache_1h, 4)
+
+  await syncModelsDev({
+    fetchImpl: async () =>
+      jsonResponse({
+        google: {
+          models: {
+            'gemini-4-hydrogen': { name: 'Hydrogen', cost: { input: 1.5, output: 7.5, cache_read: 0.075 } },
+          },
+        },
+      }),
+  })
+  const md = resolvePrice('gemini-4-hydrogen')
+  assert.equal(md.source, 'models.dev')
+  assert.equal(md.price.cache_5m, 1.5)
+  assert.equal(md.price.cache_1h, 1.5)
+})
+
+test('gemini-4-carbon builtin row matches the official 4/20/0.2 API base price and supports overrides', async () => {
+  const b = resolvePrice('gemini-4-carbon')
+  assert.equal(b.source, 'builtin')
+  assert.deepEqual(
+    [b.price.input, b.price.output, b.price.cache_read, b.price.cache_5m, b.price.cache_1h],
+    [4, 20, 0.2, 4, 4],
+  )
+
+  await syncModelsDev({
+    fetchImpl: async () =>
+      jsonResponse({
+        google: { models: { 'gemini-4-carbon': { name: 'Carbon', cost: { input: 4, output: 20, cache_read: 0.2 } } } },
+      }),
+  })
+  assert.equal(resolvePrice('gemini-4-carbon').price.input, 4)
+  const row = listPriceCatalog().find((e) => e.platform === 'google' && e.id === 'gemini-4-carbon')
+  assert.equal(row.diff, false)
+  assert.equal(setPriceOverride('google/gemini-4-carbon', { input: 6, output: 30, cache_read: 0.3 }).ok, true)
+  const ov = resolvePrice('gemini-4-carbon')
+  assert.equal(ov.source, 'override')
+  assert.deepEqual([ov.price.input, ov.price.cache_5m], [6, 6])
 })
 
 test('saving an override invalidates the memoized catalog', () => {

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { type ReactNode, useEffect, useRef } from 'react'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import {
   ArrowDown,
@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import {
   Select,
@@ -18,9 +19,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import type { ProxyBatchSelection } from './proxy-batch-model'
 import type { ProxyHover } from './proxy-hover'
 import {
   PROXY_ROW_GRID,
+  PROXY_ROW_GRID_SELECT,
+  AnthropicHeader,
   ProxyRow,
   type ProxyRowActions,
   type ProxyRowPending,
@@ -52,6 +56,7 @@ const COLUMNS: { label: string; sort?: ProxySortKey }[] = [
   { label: '地区', sort: 'geo' },
   { label: '状态', sort: 'status' },
   { label: '延迟', sort: 'latency' },
+  { label: 'Anthropic' },
   { label: '席位', sort: 'seats' },
   { label: '已绑槽位' },
   { label: '操作' },
@@ -79,6 +84,9 @@ export function ProxyList({
   dragVm,
   pending,
   actions,
+  toolbarAction,
+  batchBar,
+  selection,
 }: {
   /** 已排序全集，用于筛选计数。 */
   all: VmProxySnap[]
@@ -105,10 +113,20 @@ export function ProxyList({
   dragVm: string
   pending: ProxyRowPending
   actions: ProxyRowActions
+  toolbarAction?: ReactNode
+  batchBar?: ReactNode
+  selection?: ProxyBatchSelection
 }) {
   const searchRef = useRef<HTMLInputElement>(null)
   const healthFilter = !SEAT_FILTERS.some((f) => f.key === filter)
   const narrowed = !!query || filter !== 'all' || !!regionText
+  const rowIds = rows.map((p) => p.id || '').filter(Boolean)
+  const selectedVisibleCount = selection
+    ? rowIds.filter((id) => selection.selectedIds.has(id)).length
+    : 0
+  const allVisibleSelected =
+    rowIds.length > 0 && selectedVisibleCount === rowIds.length
+  const someVisibleSelected = selectedVisibleCount > 0 && !allVisibleSelected
 
   // `/` 聚焦搜索，和日志页、命令面板的习惯一致；输入框里按 `/` 不拦截。
   useEffect(() => {
@@ -199,6 +217,8 @@ export function ProxyList({
           <ClearChip label={regionText} onClear={onClearRegion} />
         ) : null}
 
+        {toolbarAction}
+
         {/* 宽屏用表头排序；表头隐藏时才需要这组下拉。 */}
         <div className='ms-auto flex items-center gap-1 @3xl/plist:hidden'>
           <Select
@@ -240,14 +260,35 @@ export function ProxyList({
         </div>
       </div>
 
+      {batchBar}
+
       {rows.length ? (
         <>
           <div
             className={cn(
               'hidden border-b bg-muted/30 px-4 py-1 text-[11px] font-medium text-muted-foreground',
-              PROXY_ROW_GRID
+              selection ? PROXY_ROW_GRID_SELECT : PROXY_ROW_GRID
             )}
           >
+            {selection ? (
+              <div className='flex items-center justify-center'>
+                <Checkbox
+                  aria-label='全选当前列表代理'
+                  className='data-[state=indeterminate]:border-primary data-[state=indeterminate]:bg-primary/20 data-[state=indeterminate]:text-primary'
+                  checked={
+                    allVisibleSelected
+                      ? true
+                      : someVisibleSelected
+                        ? 'indeterminate'
+                        : false
+                  }
+                  disabled={rowIds.length === 0}
+                  onCheckedChange={() =>
+                    selection.onToggleMany?.(rowIds, !allVisibleSelected)
+                  }
+                />
+              </div>
+            ) : null}
             {COLUMNS.map((c) =>
               c.sort ? (
                 <SortHeader
@@ -259,6 +300,8 @@ export function ProxyList({
                   className={c.sort === 'host' ? 'ms-[18px]' : undefined}
                   onClick={() => onSort(c.sort as ProxySortKey)}
                 />
+              ) : c.label === 'Anthropic' ? (
+                <AnthropicHeader key={c.label} label={c.label} />
               ) : (
                 <span
                   key={c.label}
@@ -282,6 +325,10 @@ export function ProxyList({
                 dragVm={dragVm}
                 pending={pending}
                 actions={actions}
+                selected={
+                  selection ? selection.selectedIds.has(p.id || '') : undefined
+                }
+                onToggleSelect={selection?.onToggle}
               />
             ))}
           </ul>

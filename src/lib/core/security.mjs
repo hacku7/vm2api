@@ -20,6 +20,18 @@ export function redactSecrets(obj) {
     .replace(/sk-ant-[a-z0-9-]{8,}/gi, (m) => m.slice(0, 14) + '***REDACTED***')
     .replace(/sk-(?:kin|vm)-[a-f0-9]{8,}/gi, (m) => m.slice(0, 10) + '***REDACTED***')
     .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer ***REDACTED***')
+    .replace(/([?&]key=)[^&"'\s\\]+/gi, '$1***REDACTED***')
+}
+
+function isGoogleGeminiApiPath(rawUrl) {
+  if (typeof rawUrl !== 'string') return false
+  const pathname = rawUrl.split('?', 1)[0]
+  return (
+    pathname === '/v1beta/models' ||
+    pathname.startsWith('/v1beta/models/') ||
+    pathname === '/v1/models' ||
+    pathname.startsWith('/v1/models/')
+  )
 }
 
 export function extractApiKey(req) {
@@ -31,16 +43,44 @@ export function extractApiKey(req) {
     return t
   }
   if (req.headers['x-api-key']) return String(req.headers['x-api-key']).trim()
+  if (req.headers['x-goog-api-key']) {
+    const t = String(req.headers['x-goog-api-key']).trim()
+    if (t.startsWith('kin-panel-')) return ''
+    return t
+  }
+  if (isGoogleGeminiApiPath(req.url)) {
+    try {
+      const q = new URL(req.url, 'http://127.0.0.1').searchParams.get('key')
+      const t = typeof q === 'string' ? q.trim() : ''
+      if (t && !t.startsWith('kin-panel-')) return t
+    } catch {}
+  }
   return ''
 }
 
-/** Simple token bucket per key */
-export function createRateLimiter({ capacity = 60, refillPerSec = 1 } = {}) {
+const MAX_RATE_LIMIT_BUCKETS = 10_000
+
+/** Simple token bucket per key; non-positive capacity or refill disables throttling. */
+export function createRateLimiter({ capacity = 60, refillPerSec = 1, maxKeys = MAX_RATE_LIMIT_BUCKETS } = {}) {
+  if (!(capacity > 0) || !(refillPerSec > 0)) return () => true
+  const cap = Number.isInteger(maxKeys) && maxKeys > 0 ? maxKeys : MAX_RATE_LIMIT_BUCKETS
   const buckets = new Map()
+  const sweep = (now) => {
+    for (const [k, entry] of buckets) {
+      const refilled = entry.tokens + ((now - entry.updated) / 1000) * refillPerSec
+      if (refilled >= capacity) buckets.delete(k)
+    }
+    while (buckets.size >= cap) {
+      const oldest = buckets.keys().next().value
+      if (oldest === undefined) break
+      buckets.delete(oldest)
+    }
+  }
   return function allow(key) {
     const now = Date.now()
     let b = buckets.get(key)
     if (!b) {
+      if (buckets.size >= cap) sweep(now)
       b = { tokens: capacity, updated: now }
       buckets.set(key, b)
     }
@@ -53,19 +93,6 @@ export function createRateLimiter({ capacity = 60, refillPerSec = 1 } = {}) {
   }
 }
 
-export const HOP_BY_HOP = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'te',
-  'trailers',
-  'transfer-encoding',
-  'upgrade',
-  'host',
-  'content-length',
-])
-
 /** Panel admin credentials (env override) */
 export function getPanelAdmin() {
   return {
@@ -75,6 +102,7 @@ export function getPanelAdmin() {
 }
 
 const SESSION_TTL_MS = 7 * 24 * 3600 * 1000
+const MAX_PANEL_SESSIONS = 10_000
 const panelSessions = new Map() // sha256(token) -> { user, role, exp }
 let _authenticateUser = null
 let _lookupRole = null
@@ -117,7 +145,7 @@ function loadSessions() {
     for (const [storedKey, s] of Object.entries(raw || {})) {
       if (s && s.exp > now) {
         const key = storedKey.startsWith('kin-panel-') ? panelSessionKey(storedKey) : storedKey
-        panelSessions.set(key, { user: s.user, role: s.role || null, exp: s.exp })
+        panelSessions.set(key, { user: s.user, role: s.role || null, exp: s.exp, buyer: s.buyer })
       }
     }
   } catch (err) {
@@ -125,12 +153,24 @@ function loadSessions() {
   }
 }
 
+function prunePanelSessions(now = Date.now()) {
+  for (const [token, s] of panelSessions.entries()) {
+    if (!s || s.exp <= now) panelSessions.delete(token)
+  }
+  while (panelSessions.size > MAX_PANEL_SESSIONS) {
+    const oldest = panelSessions.keys().next().value
+    if (oldest === undefined) break
+    panelSessions.delete(oldest)
+  }
+}
+
 function saveSessions() {
   try {
     const f = sessionFile()
     fs.mkdirSync(path.dirname(f), { recursive: true })
-    const obj = {}
     const now = Date.now()
+    prunePanelSessions(now)
+    const obj = {}
     for (const [token, s] of panelSessions.entries()) {
       if (s.exp > now) obj[token] = s
     }
@@ -152,6 +192,7 @@ export function createPanelSession(username, ttlMs = SESSION_TTL_MS, extra = {})
   panelSessions.set(panelSessionKey(token), {
     user: username,
     role,
+    buyer: extra.buyer,
     exp: Date.now() + ttlMs,
   })
   saveSessions()
@@ -227,6 +268,14 @@ export function verifyPanelLogin(username, password) {
   return { username: admin.username, role: 'admin', id: null, source: 'env' }
 }
 
+function decodeCookieValue(raw) {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
 function parseCookie(header) {
   const out = {}
   if (!header) return out
@@ -235,7 +284,7 @@ function parseCookie(header) {
     if (i < 0) continue
     const k = part.slice(0, i).trim()
     const v = part.slice(i + 1).trim()
-    if (k) out[k] = decodeURIComponent(v)
+    if (k) out[k] = decodeCookieValue(v)
   }
   return out
 }

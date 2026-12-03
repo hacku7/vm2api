@@ -1,16 +1,30 @@
 /**
- * Account-pool notify: SMTP email + Telegram bot + WeCom group robot.
+ * Account-pool notifications over email and group robots.
  * Watches the same availability口径 as the overview KPI
  * (has token and cred_status is not 不可用/吊销).
- * Secrets stay on disk; GET/public views never return pass / bot_token / webhook.
+ * Public views expose only presence flags for email passwords, Telegram tokens,
+ * WeCom Webhooks, and Feishu/Lark Webhooks and signing secrets.
  */
+import { createHmac } from 'node:crypto'
 import net from 'node:net'
 import tls from 'node:tls'
 import { CREDENTIAL_REFRESH_FAIL } from '../pool/availability.mjs'
+import { publicCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
+import { createNoiseEngine } from './notify/noise-engine.mjs'
+import { createReportScheduler, REPORT_TYPES } from './notify/report-scheduler.mjs'
+import { detectOperationalSignals } from './notify/snapshot.mjs'
+import { proxyUrlHasCredentials, redactProxyUrl, sendTelegramMessage } from './notify/telegram-client.mjs'
+import {
+  renderIncidentMessage,
+  renderNotifyPreview,
+  renderRecoveryMessage,
+  renderReportMessage,
+} from './notify/templates.mjs'
 
 export const SECRET_KEEP = '__KEEP__'
 export const DEFAULT_NOTIFY = Object.freeze({
   enabled: false,
+  timezone: 'Asia/Shanghai',
   interval_sec: 60,
   cooldown_sec: 300,
   min_available: 1,
@@ -18,6 +32,32 @@ export const DEFAULT_NOTIFY = Object.freeze({
   // Empty means the link uses this backend's own base_url.
   console_url: '',
   digest_sec: 21600,
+  anti_noise: Object.freeze({
+    debounce_sec: 120,
+    aggregate_window_sec: 30,
+    escalation_multiplier: 1.5,
+    skip_healthy_digest: true,
+    quiet_hours: Object.freeze({
+      enabled: false,
+      start: '00:00',
+      end: '08:00',
+      allow_p0: true,
+    }),
+  }),
+  thresholds: Object.freeze({
+    anthropic_400_window_min: 10,
+    anthropic_400_threshold: 20,
+    platform_error_rate_pct: 15,
+    platform_error_min_req: 30,
+    cpu_pct: 90,
+    mem_pct: 90,
+    disk_pct: 85,
+  }),
+  reports: Object.freeze({
+    daily: Object.freeze({ enabled: true, cron: '0 9 * * *', skip_if_unchanged: false }),
+    weekly: Object.freeze({ enabled: true, cron: '0 9 * * 1', skip_if_unchanged: false }),
+    monthly: Object.freeze({ enabled: true, cron: '0 9 1 * *', skip_if_unchanged: false }),
+  }),
   events: Object.freeze({
     pool_empty: true,
     pool_low: true,
@@ -28,6 +68,12 @@ export const DEFAULT_NOTIFY = Object.freeze({
     account_down: false,
     account_up: false,
     vm_down: true,
+    jev_paused: true,
+    jev_resumed: true,
+    jev_http_400_burst: true,
+    anthropic_400_burst: true,
+    platform_error_spike: true,
+    server_resource_high: true,
   }),
   email: Object.freeze({
     enabled: false,
@@ -43,16 +89,29 @@ export const DEFAULT_NOTIFY = Object.freeze({
     enabled: false,
     bot_token: '',
     chat_id: '',
+    thread_id: '',
+    parse_mode: 'HTML',
+    proxy_url: '',
+    disable_notification_low: true,
   }),
   wecom: Object.freeze({
     enabled: false,
     webhook: '',
     mention_all: false,
   }),
+  feishu: Object.freeze({
+    enabled: false,
+    webhook: '',
+    secret: '',
+  }),
 })
 
 const WECOM_WEBHOOK_BASE = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key='
 const WECOM_TEXT_MAX_BYTES = 2048
+const FEISHU_WEBHOOK =
+  /^https:\/\/(?:open\.feishu\.cn|open\.larksuite\.com)\/open-apis\/bot\/v2\/hook\/[A-Za-z0-9_-]{8,128}$/
+const FEISHU_WEBHOOK_FORMAT_ERROR = '请填写飞书或 Lark 群自定义机器人的 HTTPS Webhook 地址'
+const FEISHU_TEXT_MAX_BYTES = 3000
 
 const EVENT_TITLES = {
   pool_empty: '账号池无可用账号',
@@ -64,6 +123,9 @@ const EVENT_TITLES = {
   digest: '账号池汇报',
   revoked: '发现新吊销',
   invalid: '发现失效凭证',
+  jev_paused: '审核密钥已暂停',
+  jev_resumed: '审核密钥已恢复',
+  jev_http_400_burst: '审核上游 400 突增',
   test: '账号池汇报',
 }
 
@@ -77,14 +139,30 @@ function asBool(value, fallback) {
 }
 
 function clampInt(value, min, max, fallback) {
+  if (value == null || typeof value === 'boolean' || (typeof value === 'string' && !value.trim())) return fallback
   const n = Number(value)
-  if (!Number.isFinite(n) || n <= 0) return fallback
+  if (!Number.isFinite(n)) return fallback
   return Math.min(max, Math.max(min, Math.round(n)))
+}
+
+export function buildNotifyConsoleLink(rawUrl) {
+  const trimmed = String(rawUrl || '').trim()
+  if (!trimmed) return ''
+  const withoutHash = trimmed.split('#')[0].replace(/\/+$/, '')
+  if (!withoutHash) return ''
+  if (/\/(?:cc|console)$/i.test(withoutHash)) return `${withoutHash}#/cluster`
+  return `${withoutHash}/cc#/cluster`
 }
 
 function isSecretKeep(value) {
   const s = String(value ?? '').trim()
   return !s || s === SECRET_KEEP || s === '••••' || /^•+$/.test(s)
+}
+
+export function validateNotifyRoutingPatch(body) {
+  const webhook = body?.notify?.feishu?.webhook
+  if (isSecretKeep(webhook) || (typeof webhook === 'string' && FEISHU_WEBHOOK.test(webhook.trim()))) return
+  throw Object.assign(new TypeError(FEISHU_WEBHOOK_FORMAT_ERROR), { code: 'invalid_feishu_webhook' })
 }
 
 function normalizeEmails(input) {
@@ -100,15 +178,51 @@ function normalizeEmails(input) {
   return out
 }
 
+function clampFloat(value, min, max, fallback) {
+  if (value == null || typeof value === 'boolean' || (typeof value === 'string' && !value.trim())) return fallback
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.round(n * 100) / 100))
+}
+
+function normalizeClock(value, fallback) {
+  const s = String(value || '').trim()
+  return /^\d{2}:\d{2}$/.test(s) ? s : fallback
+}
+
+function normalizeReportSpec(raw, fallback) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  return {
+    enabled: asBool(src.enabled, fallback.enabled),
+    cron:
+      String(src.cron || fallback.cron)
+        .trim()
+        .slice(0, 64) || fallback.cron,
+    skip_if_unchanged: asBool(src.skip_if_unchanged, fallback.skip_if_unchanged),
+  }
+}
+
 export function normalizeNotifyConfig(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {}
   const emailSrc = src.email && typeof src.email === 'object' ? src.email : {}
   const tgSrc = src.telegram && typeof src.telegram === 'object' ? src.telegram : {}
   const wecomSrc = src.wecom && typeof src.wecom === 'object' ? src.wecom : {}
+  const feishuSrc = src.feishu && typeof src.feishu === 'object' ? src.feishu : {}
   const evSrc = src.events && typeof src.events === 'object' ? src.events : {}
+  const antiSrc = src.anti_noise && typeof src.anti_noise === 'object' ? src.anti_noise : {}
+  const qhSrc = antiSrc.quiet_hours && typeof antiSrc.quiet_hours === 'object' ? antiSrc.quiet_hours : {}
+  const thSrc = src.thresholds && typeof src.thresholds === 'object' ? src.thresholds : {}
+  const repSrc = src.reports && typeof src.reports === 'object' ? src.reports : {}
   const port = clampInt(emailSrc.port, 1, 65535, DEFAULT_NOTIFY.email.port)
+  const parseMode = String(tgSrc.parse_mode || DEFAULT_NOTIFY.telegram.parse_mode)
+    .trim()
+    .toUpperCase()
   return {
     enabled: asBool(src.enabled, false),
+    timezone:
+      String(src.timezone || DEFAULT_NOTIFY.timezone)
+        .trim()
+        .slice(0, 64) || DEFAULT_NOTIFY.timezone,
     interval_sec: clampInt(src.interval_sec, 15, 86400, DEFAULT_NOTIFY.interval_sec),
     cooldown_sec: clampInt(src.cooldown_sec, 30, 86400, DEFAULT_NOTIFY.cooldown_sec),
     digest_sec: clampInt(src.digest_sec, 300, 86400, DEFAULT_NOTIFY.digest_sec),
@@ -118,6 +232,62 @@ export function normalizeNotifyConfig(raw = {}) {
       String(src.console_url || DEFAULT_NOTIFY.console_url)
         .trim()
         .slice(0, 200) || DEFAULT_NOTIFY.console_url,
+    anti_noise: {
+      debounce_sec: clampInt(antiSrc.debounce_sec, 0, 3600, DEFAULT_NOTIFY.anti_noise.debounce_sec),
+      aggregate_window_sec: clampInt(
+        antiSrc.aggregate_window_sec,
+        0,
+        600,
+        DEFAULT_NOTIFY.anti_noise.aggregate_window_sec,
+      ),
+      escalation_multiplier: clampFloat(
+        antiSrc.escalation_multiplier,
+        1.1,
+        10,
+        DEFAULT_NOTIFY.anti_noise.escalation_multiplier,
+      ),
+      skip_healthy_digest: asBool(antiSrc.skip_healthy_digest, DEFAULT_NOTIFY.anti_noise.skip_healthy_digest),
+      quiet_hours: {
+        enabled: asBool(qhSrc.enabled, DEFAULT_NOTIFY.anti_noise.quiet_hours.enabled),
+        start: normalizeClock(qhSrc.start, DEFAULT_NOTIFY.anti_noise.quiet_hours.start),
+        end: normalizeClock(qhSrc.end, DEFAULT_NOTIFY.anti_noise.quiet_hours.end),
+        allow_p0: asBool(qhSrc.allow_p0, DEFAULT_NOTIFY.anti_noise.quiet_hours.allow_p0),
+      },
+    },
+    thresholds: {
+      anthropic_400_window_min: clampInt(
+        thSrc.anthropic_400_window_min,
+        1,
+        120,
+        DEFAULT_NOTIFY.thresholds.anthropic_400_window_min,
+      ),
+      anthropic_400_threshold: clampInt(
+        thSrc.anthropic_400_threshold,
+        1,
+        10000,
+        DEFAULT_NOTIFY.thresholds.anthropic_400_threshold,
+      ),
+      platform_error_rate_pct: clampInt(
+        thSrc.platform_error_rate_pct,
+        1,
+        100,
+        DEFAULT_NOTIFY.thresholds.platform_error_rate_pct,
+      ),
+      platform_error_min_req: clampInt(
+        thSrc.platform_error_min_req,
+        1,
+        100000,
+        DEFAULT_NOTIFY.thresholds.platform_error_min_req,
+      ),
+      cpu_pct: clampInt(thSrc.cpu_pct, 10, 100, DEFAULT_NOTIFY.thresholds.cpu_pct),
+      mem_pct: clampInt(thSrc.mem_pct, 10, 100, DEFAULT_NOTIFY.thresholds.mem_pct),
+      disk_pct: clampInt(thSrc.disk_pct, 10, 100, DEFAULT_NOTIFY.thresholds.disk_pct),
+    },
+    reports: {
+      daily: normalizeReportSpec(repSrc.daily, DEFAULT_NOTIFY.reports.daily),
+      weekly: normalizeReportSpec(repSrc.weekly, DEFAULT_NOTIFY.reports.weekly),
+      monthly: normalizeReportSpec(repSrc.monthly, DEFAULT_NOTIFY.reports.monthly),
+    },
     events: {
       pool_empty: asBool(evSrc.pool_empty, true),
       pool_low: asBool(evSrc.pool_low, true),
@@ -128,6 +298,12 @@ export function normalizeNotifyConfig(raw = {}) {
       account_down: asBool(evSrc.account_down, false),
       account_up: asBool(evSrc.account_up, false),
       vm_down: asBool(evSrc.vm_down, true),
+      jev_paused: asBool(evSrc.jev_paused, true),
+      jev_resumed: asBool(evSrc.jev_resumed, true),
+      jev_http_400_burst: asBool(evSrc.jev_http_400_burst, true),
+      anthropic_400_burst: asBool(evSrc.anthropic_400_burst, true),
+      platform_error_spike: asBool(evSrc.platform_error_spike, true),
+      server_resource_high: asBool(evSrc.server_resource_high, true),
     },
     email: {
       enabled: asBool(emailSrc.enabled, false),
@@ -151,6 +327,17 @@ export function normalizeNotifyConfig(raw = {}) {
       chat_id: String(tgSrc.chat_id || '')
         .trim()
         .slice(0, 80),
+      thread_id: String(tgSrc.thread_id || '')
+        .trim()
+        .slice(0, 32),
+      parse_mode: parseMode === 'TEXT' ? 'TEXT' : 'HTML',
+      proxy_url: String(tgSrc.proxy_url || '')
+        .trim()
+        .slice(0, 500),
+      disable_notification_low: asBool(
+        tgSrc.disable_notification_low,
+        DEFAULT_NOTIFY.telegram.disable_notification_low,
+      ),
     },
     wecom: {
       enabled: asBool(wecomSrc.enabled, false),
@@ -158,6 +345,13 @@ export function normalizeNotifyConfig(raw = {}) {
         .trim()
         .slice(0, 500),
       mention_all: asBool(wecomSrc.mention_all, false),
+    },
+    feishu: {
+      enabled: asBool(feishuSrc.enabled, false),
+      webhook: String(feishuSrc.webhook || '')
+        .trim()
+        .slice(0, 500),
+      secret: String(feishuSrc.secret || '').trim(),
     },
   }
 }
@@ -168,22 +362,50 @@ export function mergeNotifyConfig(previous = {}, patch = {}) {
   const emailPatch = nextSrc.email && typeof nextSrc.email === 'object' ? nextSrc.email : {}
   const tgPatch = nextSrc.telegram && typeof nextSrc.telegram === 'object' ? nextSrc.telegram : {}
   const wecomPatch = nextSrc.wecom && typeof nextSrc.wecom === 'object' ? nextSrc.wecom : {}
+  const feishuPatch = nextSrc.feishu && typeof nextSrc.feishu === 'object' ? nextSrc.feishu : {}
+  const antiPatch = nextSrc.anti_noise && typeof nextSrc.anti_noise === 'object' ? nextSrc.anti_noise : {}
+  const thPatch = nextSrc.thresholds && typeof nextSrc.thresholds === 'object' ? nextSrc.thresholds : {}
+  const repPatch = nextSrc.reports && typeof nextSrc.reports === 'object' ? nextSrc.reports : {}
   const merged = normalizeNotifyConfig({
     ...prev,
     ...nextSrc,
+    anti_noise: {
+      ...prev.anti_noise,
+      ...antiPatch,
+      quiet_hours: { ...prev.anti_noise.quiet_hours, ...(antiPatch.quiet_hours || {}) },
+    },
+    thresholds: { ...prev.thresholds, ...thPatch },
+    reports: {
+      daily: { ...prev.reports.daily, ...(repPatch.daily || {}) },
+      weekly: { ...prev.reports.weekly, ...(repPatch.weekly || {}) },
+      monthly: { ...prev.reports.monthly, ...(repPatch.monthly || {}) },
+    },
     events: { ...prev.events, ...(nextSrc.events || {}) },
     email: { ...prev.email, ...emailPatch },
     telegram: { ...prev.telegram, ...tgPatch },
     wecom: { ...prev.wecom, ...wecomPatch },
+    feishu: { ...prev.feishu, ...feishuPatch },
   })
   if (isSecretKeep(emailPatch.pass)) merged.email.pass = prev.email.pass
   if (isSecretKeep(tgPatch.bot_token)) merged.telegram.bot_token = prev.telegram.bot_token
+  if (tgPatch.clear_proxy_url === true) merged.telegram.proxy_url = ''
+  else if (isSecretKeep(tgPatch.proxy_url) && tgPatch.proxy_url !== '')
+    merged.telegram.proxy_url = prev.telegram.proxy_url
+  else if (tgPatch.proxy_url === undefined) merged.telegram.proxy_url = prev.telegram.proxy_url
+  else if (tgPatch.proxy_url === '' && proxyUrlHasCredentials(prev.telegram.proxy_url)) {
+    // Empty string on an authenticated proxy keeps existing value unless clear_proxy_url is set
+    merged.telegram.proxy_url = prev.telegram.proxy_url
+  }
   if (isSecretKeep(wecomPatch.webhook)) merged.wecom.webhook = prev.wecom.webhook
+  if (isSecretKeep(feishuPatch.webhook)) merged.feishu.webhook = prev.feishu.webhook
+  if (feishuPatch.clear_secret === true) merged.feishu.secret = ''
+  else if (isSecretKeep(feishuPatch.secret)) merged.feishu.secret = prev.feishu.secret
   return merged
 }
 
 export function publicNotifyConfig(raw = {}) {
   const cfg = normalizeNotifyConfig(raw)
+  const hasProxyAuth = proxyUrlHasCredentials(cfg.telegram.proxy_url)
   return {
     ...cfg,
     email: {
@@ -195,18 +417,31 @@ export function publicNotifyConfig(raw = {}) {
       ...cfg.telegram,
       bot_token: '',
       bot_token_set: !!cfg.telegram.bot_token,
+      proxy_url: hasProxyAuth ? redactProxyUrl(cfg.telegram.proxy_url) : cfg.telegram.proxy_url,
+      proxy_url_set: !!cfg.telegram.proxy_url,
+      proxy_url_has_auth: hasProxyAuth,
     },
     wecom: {
       ...cfg.wecom,
       webhook: '',
       webhook_set: !!cfg.wecom.webhook,
     },
+    feishu: {
+      enabled: cfg.feishu.enabled,
+      webhook: '',
+      webhook_set: !!cfg.feishu.webhook,
+      secret: '',
+      secret_set: !!cfg.feishu.secret,
+    },
   }
 }
 
-export function publicRoutingNotify(routing = {}) {
+export function publicRoutingConfig(routing = {}) {
   return {
     ...routing,
+    oauth: {
+      captcha_solver: publicCaptchaSolverConfig(routing?.oauth?.captcha_solver),
+    },
     notify: publicNotifyConfig(routing?.notify),
   }
 }
@@ -422,7 +657,80 @@ export function detectPoolNotifyEvents(prev, next, cfg = DEFAULT_NOTIFY) {
       })
     }
   }
+  const nextJev = next.jev
+  const prevJev = prev?.jev
+  if (nextJev) {
+    const prevPaused = new Map((prevJev?.paused || []).map((row) => [row.key_fingerprint, row]))
+    const nextPaused = new Map((nextJev.paused || []).map((row) => [row.key_fingerprint, row]))
+    if (ev.jev_paused) {
+      for (const row of nextPaused.values()) {
+        if (!prevPaused.has(row.key_fingerprint)) {
+          events.push({
+            type: 'jev_paused',
+            title: EVENT_TITLES.jev_paused,
+            key_fingerprint: row.key_fingerprint,
+            masked_key: row.masked_key,
+            reason: row.reason,
+            http_status: row.http_status,
+            at: row.at,
+            until: row.until,
+            seconds_left: row.seconds_left,
+            active_keys: nextJev.active_keys,
+            total_keys: nextJev.total_keys,
+          })
+        }
+      }
+    }
+    if (ev.jev_resumed && prevJev) {
+      for (const row of prevPaused.values()) {
+        if (!nextPaused.has(row.key_fingerprint)) {
+          events.push({
+            type: 'jev_resumed',
+            title: EVENT_TITLES.jev_resumed,
+            key_fingerprint: row.key_fingerprint,
+            masked_key: row.masked_key,
+            reason: row.reason,
+            active_keys: nextJev.active_keys,
+            total_keys: nextJev.total_keys,
+          })
+        }
+      }
+    }
+    if (ev.jev_http_400_burst) {
+      const h400 = nextJev.http_400
+      const threshold = Number(h400?.threshold || 20)
+      const prevCount = Number(prevJev?.http_400?.count || 0)
+      const nextCount = Number(h400?.count || 0)
+      if (nextCount >= threshold && prevCount < threshold) {
+        events.push({
+          type: 'jev_http_400_burst',
+          title: EVENT_TITLES.jev_http_400_burst,
+          count: nextCount,
+          window_sec: Number(h400?.window_sec || 600),
+          threshold,
+          first_at: h400?.first_at || null,
+          last_at: h400?.last_at || null,
+          key_fingerprints: Array.isArray(h400?.key_fingerprints) ? h400.key_fingerprints : [],
+        })
+      }
+    }
+  }
   return events
+}
+
+const JEV_PAUSE_REASONS = {
+  auth: '凭据失效',
+  rate_limited: '限流',
+  overloaded: '过载',
+}
+
+function shanghaiTimeOnly(iso) {
+  if (!iso) return '—'
+  try {
+    return new Date(iso).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
+  } catch {
+    return String(iso)
+  }
 }
 
 function shanghaiClock(iso) {
@@ -458,59 +766,125 @@ function fmtTok(n) {
 export function formatNotifyMessage(event, snap, cfg = DEFAULT_NOTIFY, baseUrl = '') {
   const title = event?.title || EVENT_TITLES[event?.type] || '账号池汇报'
   const lines = [`【KIN】${title}`]
+  const summary = []
   if (snap) {
     lines.push('')
     lines.push(
       `凭证 ${snap.with_token ?? 0} · 可用 ${snap.available ?? 0} · 在线 ${snap.online ?? 0} · 不可用 ${snap.unavailable ?? 0}`,
     )
-    lines.push(
+    summary.push(
       `吊销 ${snap.revoked ?? 0} · 今日吊销 ${snap.today_revoked ?? 0} · 失效 ${snap.invalid ?? 0} · 今日失效 ${snap.today_invalid ?? 0}`,
     )
     if (snap.limited || 0 || snap.warned || 0 || snap.no_token || 0) {
-      lines.push(
+      summary.push(
         `限制 ${snap.limited || 0} · 警告 ${snap.warned || 0} · 无凭证 ${snap.no_token || 0} · 槽 ${snap.total ?? 0}`,
       )
     } else {
-      lines.push(`槽 ${snap.total ?? 0}`)
+      summary.push(`槽 ${snap.total ?? 0}`)
     }
     const today = snap.today || {}
-    lines.push(`今日 ${fmtUsd(today.cost)} · ${today.requests || 0} req · ${fmtTok(today.tokens)} tok`)
+    summary.push(`今日 ${fmtUsd(today.cost)} · ${today.requests || 0} req · ${fmtTok(today.tokens)} tok`)
     const sla = today.sla == null ? '' : ` · SLA ${(Number(today.sla) * 100).toFixed(1)}%`
-    lines.push(`错误 ${today.errors || 0} · 429 ${today.status_429 || 0} · 529 ${today.status_529 || 0}${sla}`)
+    summary.push(`错误 ${today.errors || 0} · 429 ${today.status_429 || 0} · 529 ${today.status_529 || 0}${sla}`)
+    lines.push(...summary)
   }
+  const details = []
   if (event?.type === 'pool_low' && event.min_available) {
-    lines.push(`阈值 ${event.min_available}`)
+    details.push(`阈值 ${event.min_available}`)
   }
   if (event?.id) {
-    lines.push(`${event.id}${event.email ? ' ' + event.email : ''} ${event.status || ''}`.trim())
+    details.push(`${event.id}${event.email ? ' ' + event.email : ''} ${event.status || ''}`.trim())
   }
   if (event?.type === 'vm_down') {
-    lines.push(`节点 ${event.node_id || '本机'}`)
-    lines.push(`原因 ${event.reason}${event.detail ? ': ' + event.detail : ''}`)
-    lines.push('该 VM 当前不可连通，已退出调度。')
+    details.push(`节点 ${event.node_id || '本机'}`)
+    details.push(`原因 ${event.reason}${event.detail ? ': ' + event.detail : ''}`)
+    details.push('该 VM 当前不可连通，已退出调度。')
+  }
+  if (event?.type === 'jev_paused') {
+    const label = event.masked_key || event.key_fingerprint || '未知密钥'
+    const fpSuffix = event.key_fingerprint && event.masked_key ? ` (${event.key_fingerprint})` : ''
+    const reasonText = JEV_PAUSE_REASONS[event.reason] || event.reason || '异常'
+    const httpText = event.http_status ? `上游 ${event.http_status}（${reasonText}）` : reasonText
+    details.push(`密钥 ${label}${fpSuffix} · ${httpText}`)
+    if (event.until) {
+      const sec =
+        event.seconds_left != null
+          ? event.seconds_left
+          : Math.max(0, Math.ceil((Date.parse(event.until) - Date.now()) / 1000))
+      details.push(`自动恢复 ${sec} 秒后重试（预计 ${shanghaiTimeOnly(event.until)}）`)
+    } else {
+      details.push('永久暂停 · 需人工恢复：面板 → 风控 → 审核模型')
+    }
+    if (event.total_keys != null) {
+      details.push(`可用密钥 ${event.active_keys ?? 0} / ${event.total_keys}`)
+    }
+  }
+  if (event?.type === 'jev_resumed') {
+    const label = event.masked_key || event.key_fingerprint || '未知密钥'
+    const fpSuffix = event.key_fingerprint && event.masked_key ? ` (${event.key_fingerprint})` : ''
+    details.push(`密钥 ${label}${fpSuffix} 已恢复调用`)
+    if (event.total_keys != null) {
+      details.push(`可用密钥 ${event.active_keys ?? 0} / ${event.total_keys}`)
+    }
+  }
+  if (event?.type === 'jev_http_400_burst') {
+    const mins = Math.max(1, Math.round(Number(event.window_sec || 600) / 60))
+    details.push(
+      `${mins} 分钟内 ${event.count || 0} 次 400 · 首次 ${shanghaiTimeOnly(event.first_at)} · 最近 ${shanghaiTimeOnly(event.last_at)}`,
+    )
+    if (event.key_fingerprints?.length) {
+      details.push(`涉及密钥指纹 ${event.key_fingerprints.join('、')}`)
+    }
   }
   if (event?.ids?.length) {
-    lines.push(`新增 ${event.count || event.ids.length} 个`)
+    details.push(`新增 ${event.count || event.ids.length} 个`)
   }
+  lines.push(...details)
   const todayIssues = todayIssueAccounts(snap)
   const preview = todayIssues.slice(0, 5)
-  if (preview.length) {
+  const issues = preview.map((row) => `· ${accountLine(row)}`)
+  if (issues.length) {
     lines.push('')
     lines.push('今日不可用 / 失效')
-    for (const row of preview) lines.push(`· ${accountLine(row)}`)
     const more = todayIssues.length - preview.length
-    if (more > 0) lines.push(`· 另有 ${more} 个`)
+    if (more > 0) issues.push(`· 另有 ${more} 个`)
+    lines.push(...issues)
   }
+  const time = snap?.at ? shanghaiClock(snap.at) : ''
   if (snap?.at) {
     lines.push('')
-    lines.push(shanghaiClock(snap.at))
+    lines.push(time)
   }
-  const url = String(cfg.console_url || baseUrl || '').replace(/\/$/, '')
-  if (url) lines.push(`${url}/#/cluster`)
+  const consoleLink = buildNotifyConsoleLink(cfg.console_url || baseUrl)
+  if (consoleLink) lines.push(consoleLink)
   return {
     title,
     text: lines.join('\n'),
     subject: `KIN · ${title}`,
+    eventType: event?.type,
+    details,
+    issues,
+    metrics: snap
+      ? [
+          ['可用', snap.available ?? 0],
+          ['在线', snap.online ?? 0],
+          ['不可用', snap.unavailable ?? 0],
+        ]
+      : [],
+    pool: snap && {
+      with_token: snap.with_token ?? 0,
+      total: snap.total ?? 0,
+      limited: snap.limited,
+      warned: snap.warned,
+      no_token: snap.no_token,
+      revoked: snap.revoked,
+      today_revoked: snap.today_revoked,
+      invalid: snap.invalid,
+      today_invalid: snap.today_invalid,
+    },
+    today: snap?.today,
+    time,
+    consoleLink,
   }
 }
 
@@ -541,10 +915,10 @@ export function wecomChannelReady(cfg) {
 }
 
 export function notifyChannelsReady(cfg) {
-  const email = emailChannelReady(cfg)
-  const telegram = telegramChannelReady(cfg)
-  const wecom = wecomChannelReady(cfg)
-  return { email, telegram, wecom, any: email || telegram || wecom }
+  const ready = Object.fromEntries(
+    Object.entries(NOTIFY_CHANNELS).map(([channel, adapter]) => [channel, adapter.ready(cfg)]),
+  )
+  return { ...ready, any: Object.values(ready).some(Boolean) }
 }
 
 function smtpExpectOk(reply, allowed) {
@@ -711,32 +1085,8 @@ function redactTelegramError(text, token) {
 }
 
 export async function sendTelegramNotify(cfg, message, opts = {}) {
-  const tg = cfg?.telegram || {}
   if (!telegramCredentialsReady(cfg)) throw new Error('telegram_not_configured')
-  const url = `https://api.telegram.org/bot${tg.bot_token}/sendMessage`
-  const fetchFn = opts.fetch || globalThis.fetch
-  if (typeof fetchFn !== 'function') throw new Error('telegram_fetch_missing')
-  const res = await fetchFn(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: tg.chat_id,
-      text: String(message.text || message.title || 'KIN'),
-      disable_web_page_preview: true,
-    }),
-    signal: opts.signal,
-  })
-  const raw = await res.text().catch(() => '')
-  let data = {}
-  try {
-    data = raw ? JSON.parse(raw) : {}
-  } catch {
-    data = { description: raw }
-  }
-  if (!res.ok || data.ok === false) {
-    throw new Error(redactTelegramError(data.description || `telegram_http_${res.status}`, tg.bot_token))
-  }
-  return { ok: true, channel: 'telegram', chat_id: tg.chat_id }
+  return sendTelegramMessage(cfg, message, opts)
 }
 
 // Accepts the full robot URL copied from WeCom or just its key.
@@ -807,29 +1157,208 @@ export async function sendWecomNotify(cfg, message, opts = {}) {
   return { ok: true, channel: 'wecom' }
 }
 
+const FEISHU_EVENT_COLORS = {
+  pool_empty: 'red',
+  vm_down: 'red',
+  revoked: 'red',
+  jev_paused: 'red',
+  invalid: 'orange',
+  pool_low: 'orange',
+  account_down: 'orange',
+  jev_http_400_burst: 'orange',
+  pool_recovered: 'green',
+  account_up: 'green',
+  jev_resumed: 'green',
+}
+
+function feishuSummaryTable(cells) {
+  const columns = cells.map(([label], index) => ({
+    name: `value_${index}`,
+    display_name: label,
+    data_type: 'text',
+    width: index === 0 ? '34%' : '33%',
+    horizontal_align: 'center',
+  }))
+  return {
+    tag: 'table',
+    page_size: 1,
+    row_height: 'low',
+    header_style: { bold: true, text_align: 'center' },
+    columns,
+    rows: [Object.fromEntries(columns.map(({ name }, index) => [name, String(cells[index][1])]))],
+  }
+}
+
+function feishuCard(message) {
+  const plainText = (content) => ({ tag: 'plain_text', content })
+  const paragraph = (content) => ({ tag: 'div', text: plainText(content) })
+  const textBlock = (lines) => paragraph(truncateUtf8(lines.join('\n'), FEISHU_TEXT_MAX_BYTES))
+  const elements = []
+  const section = (title, ...content) => {
+    if (elements.length) elements.push({ tag: 'hr' })
+    elements.push({ tag: 'markdown', content: `**${title}**` }, ...content)
+  }
+  if (message.eventType === 'test') {
+    elements.push(paragraph('飞书群机器人已收到 VM2API 的测试通知。'))
+  } else {
+    if (message.details?.length) section('事件详情', textBlock(message.details))
+    if (message.metrics?.length) {
+      if (elements.length) elements.push({ tag: 'hr' })
+      elements.push({
+        tag: 'column_set',
+        flex_mode: 'none',
+        columns: message.metrics.map(([label, count]) => ({
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          elements: [{ tag: 'markdown', content: `**${Number(count) || 0}**\n${label}` }],
+        })),
+      })
+    }
+    if (message.pool) {
+      const pool = message.pool
+      elements.push(paragraph(`已配置凭证 ${pool.with_token} / ${pool.total} 个槽位`))
+      const flags = [
+        ['限额', pool.limited],
+        ['告警', pool.warned],
+        ['无凭证', pool.no_token],
+        ['吊销', pool.revoked],
+        ['今日吊销', pool.today_revoked],
+        ['失效', pool.invalid],
+        ['今日失效', pool.today_invalid],
+      ].filter(([, count]) => Number(count) > 0)
+      if (flags.length) elements.push(paragraph(flags.map(([label, count]) => `${label} ${count}`).join(' · ')))
+    }
+    if (message.today) {
+      const today = message.today
+      section(
+        '今日用量',
+        feishuSummaryTable([
+          ['请求量', Number(today.requests || 0).toLocaleString('zh-CN')],
+          ['Token', fmtTok(today.tokens)],
+          ['费用', fmtUsd(today.cost)],
+        ]),
+      )
+      section(
+        '今日请求健康',
+        feishuSummaryTable([
+          ['SLA', today.sla == null ? '—' : `${(Number(today.sla) * 100).toFixed(1)}%`],
+          ['失败请求', today.errors || 0],
+          ['429 / 529', `${today.status_429 || 0} / ${today.status_529 || 0}`],
+        ]),
+      )
+    }
+    if (message.issues?.length) {
+      section('今日不可用 / 失效', textBlock(message.issues))
+    }
+  }
+  if (!elements.length) elements.push(textBlock([String(message.text || message.title || 'VM2API')]))
+  if (message.eventType !== 'test' && (message.time || message.consoleLink)) elements.push({ tag: 'hr' })
+  if (message.time) elements.push(paragraph(`${message.time} · 北京时间`))
+  if (/^https?:\/\//i.test(message.consoleLink || '')) {
+    elements.push({
+      tag: 'button',
+      type: 'default',
+      text: plainText('打开集群控制台'),
+      behaviors: [{ type: 'open_url', default_url: message.consoleLink }],
+    })
+  }
+  return {
+    schema: '2.0',
+    header: {
+      template: FEISHU_EVENT_COLORS[message.eventType] || 'blue',
+      title: plainText(truncateUtf8(String(message.title || 'VM2API 通知'), 180)),
+      subtitle: plainText('VM2API · 通知'),
+    },
+    body: { direction: 'vertical', padding: '12px 16px 12px 16px', elements },
+  }
+}
+
+async function sendFeishuNotify(cfg, message, opts = {}) {
+  const { webhook, secret } = cfg?.feishu || {}
+  if (!webhook) throw new Error('飞书 Webhook 未配置')
+  if (!FEISHU_WEBHOOK.test(webhook)) throw new Error(FEISHU_WEBHOOK_FORMAT_ERROR)
+  const payload = {
+    msg_type: 'interactive',
+    card: feishuCard(message),
+  }
+  if (secret) {
+    const timestamp = String(Math.floor(Date.now() / 1000))
+    payload.timestamp = timestamp
+    payload.sign = createHmac('sha256', `${timestamp}\n${secret}`).digest('base64')
+  }
+
+  const fetchFn = opts.fetch || globalThis.fetch
+  const timeout = AbortSignal.timeout(10_000)
+  const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout
+  let response
+  let raw
+  try {
+    signal.throwIfAborted()
+    response = await fetchFn(webhook, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+      body: JSON.stringify(payload),
+      redirect: 'error',
+      signal,
+    })
+    if (response.ok) raw = await response.text()
+  } catch (error) {
+    opts.signal?.throwIfAborted()
+    if (error?.name === 'AbortError' && !timeout.aborted) throw error
+    const code = error?.cause?.code ?? error?.code ?? ''
+    if (timeout.aborted || error?.name === 'TimeoutError' || ['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) {
+      throw new Error('飞书 / Lark Webhook 请求超时')
+    }
+    if (['ENOTFOUND', 'EAI_AGAIN'].includes(code)) throw new Error('飞书 / Lark Webhook DNS 解析失败')
+    if (/^(?:ERR_TLS_|ERR_SSL_|CERT_|DEPTH_ZERO_|SELF_SIGNED_|UNABLE_TO_)/.test(code)) {
+      throw new Error('飞书 / Lark Webhook TLS 校验失败')
+    }
+    throw new Error('飞书 / Lark Webhook 连接失败')
+  }
+  if (!response.ok) throw new Error(`飞书 / Lark Webhook HTTP ${response.status}`)
+  let data
+  try {
+    data = JSON.parse(raw)
+  } catch {
+    throw new Error('飞书 Webhook 返回了无效响应')
+  }
+  const code = data?.code ?? data?.StatusCode
+  if (code === 0) return { ok: true, channel: 'feishu' }
+  if (code === 19021) throw new Error('飞书签名校验失败，请检查机器人签名密钥')
+  if (code === 19022) throw new Error('飞书机器人拒绝请求，请检查 IP 白名单')
+  if (code === 19024) throw new Error('飞书机器人拒绝请求，请检查关键词设置')
+  if (Number.isInteger(code)) throw new Error(`飞书 Webhook 错误码 ${code}`)
+  throw new Error('飞书 Webhook 返回了无效响应')
+}
+
+const NOTIFY_CHANNELS = Object.freeze({
+  email: { ready: emailChannelReady, send: sendEmailNotify },
+  telegram: { ready: telegramChannelReady, send: sendTelegramNotify },
+  wecom: { ready: wecomChannelReady, send: sendWecomNotify },
+  feishu: {
+    ready: (cfg) => !!(cfg?.feishu?.enabled && FEISHU_WEBHOOK.test(cfg.feishu.webhook)),
+    send: sendFeishuNotify,
+  },
+})
+
+export function isNotifyChannel(channel) {
+  return Object.hasOwn(NOTIFY_CHANNELS, channel)
+}
+
 export async function dispatchNotify(cfg, message, opts = {}) {
+  opts.signal?.throwIfAborted()
   const ready = notifyChannelsReady(cfg)
   if (!ready.any) return { ok: false, error: 'no_channel', results: [] }
   const results = []
-  if (ready.email && (!opts.channels || opts.channels.includes('email'))) {
+  for (const [channel, { send }] of Object.entries(NOTIFY_CHANNELS)) {
+    if (!ready[channel] || (opts.channels && !opts.channels.includes(channel))) continue
     try {
-      results.push(await sendEmailNotify(cfg, message, opts))
+      results.push(await send(cfg, message, opts))
     } catch (err) {
-      results.push({ ok: false, channel: 'email', error: String(err?.message || err).slice(0, 180) })
-    }
-  }
-  if (ready.telegram && (!opts.channels || opts.channels.includes('telegram'))) {
-    try {
-      results.push(await sendTelegramNotify(cfg, message, opts))
-    } catch (err) {
-      results.push({ ok: false, channel: 'telegram', error: String(err?.message || err).slice(0, 180) })
-    }
-  }
-  if (ready.wecom && (!opts.channels || opts.channels.includes('wecom'))) {
-    try {
-      results.push(await sendWecomNotify(cfg, message, opts))
-    } catch (err) {
-      results.push({ ok: false, channel: 'wecom', error: String(err?.message || err).slice(0, 180) })
+      opts.signal?.throwIfAborted()
+      if (err?.name === 'AbortError') throw err
+      results.push({ ok: false, channel, error: String(err?.message || err).slice(0, 180) })
     }
   }
   return {
@@ -839,10 +1368,11 @@ export async function dispatchNotify(cfg, message, opts = {}) {
 }
 
 export async function sendNotifyTest(cfg, channel, extra = {}) {
+  const want = String(channel || '').toLowerCase()
   const message = formatNotifyMessage(
     {
       type: 'test',
-      title: extra.title || EVENT_TITLES.test,
+      title: extra.title || (want === 'feishu' ? '飞书通知测试' : EVENT_TITLES.test),
     },
     extra.snapshot || {
       at: new Date().toISOString(),
@@ -854,10 +1384,7 @@ export async function sendNotifyTest(cfg, channel, extra = {}) {
     cfg,
     extra.baseUrl,
   )
-  const want = String(channel || '').toLowerCase()
-  if (want === 'email') return sendEmailNotify(cfg, message, extra)
-  if (want === 'telegram') return sendTelegramNotify(cfg, message, extra)
-  if (want === 'wecom') return sendWecomNotify(cfg, message, extra)
+  if (isNotifyChannel(want)) return NOTIFY_CHANNELS[want].send(cfg, message, extra)
   return dispatchNotify(cfg, message, extra)
 }
 
@@ -867,22 +1394,205 @@ export function createNotifyMonitor(opts = {}) {
   let lastEvents = []
   let lastError = null
   let lastRunAt = 0
+  let lastPruneAt = 0
   let inflight = null
   let timer = null
   const lastSent = new Map()
   const pendingVmDown = new Map()
   const nowFn = opts.now || (() => Date.now())
+  const auditRepo = opts.auditRepo || null
+  const noiseEngine = createNoiseEngine({ repo: auditRepo })
+
+  const dispatchWithAudit = async (message, meta = {}, deliveryOptions = {}) => {
+    const t0 = nowFn()
+    const sendFn = opts.send || ((msg, ev, extra) => dispatchNotify(config, msg, extra))
+    try {
+      const result = await sendFn(message, meta.event || meta, deliveryOptions)
+      const failedChannels = Array.isArray(result?.results) ? result.results.filter((row) => row?.ok === false) : []
+      const ok = result?.ok !== false && !failedChannels.length
+      const errMsg = ok
+        ? null
+        : String(
+            failedChannels.map((row) => row.error || 'notify_delivery_failed').join('; ') ||
+              result?.error ||
+              'notify_delivery_failed',
+          ).slice(0, 180)
+      if (auditRepo) {
+        noiseEngine.recordDeliveryOutcome({
+          category: meta.category || message.category || 'incident',
+          event_type: meta.event_type || message.eventType || 'incident',
+          severity: meta.severity || message.severity || 'p1',
+          platform: meta.platform || 'all',
+          fingerprint: meta.fingerprint || message.eventType || 'default',
+          channel:
+            Array.isArray(result?.results) && result.results.length === 1 ? result.results[0].channel || 'all' : 'all',
+          merged_count: meta.merged_count || 1,
+          ok,
+          reason: meta.reason || null,
+          title: message.title || meta.title || null,
+          payload_preview: message.html || message.text || null,
+          latency_ms: Math.max(0, nowFn() - t0),
+          error_message: errMsg,
+          now: nowFn(),
+        })
+      }
+      return { ok, result, failedChannels, error: errMsg }
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err
+      const errMsg = String(err?.message || err).slice(0, 180)
+      if (auditRepo) {
+        noiseEngine.recordDeliveryOutcome({
+          category: meta.category || message.category || 'incident',
+          event_type: meta.event_type || message.eventType || 'incident',
+          severity: meta.severity || message.severity || 'p1',
+          platform: meta.platform || 'all',
+          fingerprint: meta.fingerprint || message.eventType || 'default',
+          channel: 'all',
+          merged_count: meta.merged_count || 1,
+          ok: false,
+          reason: meta.reason || null,
+          title: message.title || meta.title || null,
+          payload_preview: message.html || message.text || null,
+          latency_ms: Math.max(0, nowFn() - t0),
+          error_message: errMsg,
+          now: nowFn(),
+        })
+      }
+      return { ok: false, result: null, failedChannels: [], error: errMsg }
+    }
+  }
+
+  const buildOperationalSnapshot = async ({ includeLongPeriods = false } = {}) => {
+    const base = snapshot || (typeof opts.snapshot === 'function' ? await opts.snapshot() : null)
+    if (typeof opts.operationalSnapshot === 'function') {
+      return opts.operationalSnapshot({ baseSnapshot: base, cfg: config, includeLongPeriods })
+    }
+    return base || {}
+  }
+
+  const sendReport = async (type = 'daily', { force = true } = {}) => {
+    const reportType = REPORT_TYPES.includes(type) ? type : 'daily'
+    const nowMs = nowFn()
+    const opSnap = await buildOperationalSnapshot({ includeLongPeriods: reportType !== 'daily' })
+    const spec = config.reports?.[reportType] || {}
+    const eff24h = auditRepo ? auditRepo.getSummary({ range: '24h', now: nowMs }) : null
+    if (!force && spec.skip_if_unchanged) {
+      const period = opSnap?.periods?.[reportType] || opSnap?.periods?.daily || {}
+      const activeCnt = eff24h?.active_incidents || 0
+      if (activeCnt === 0 && Number(period.errors_total || 0) === 0 && Number(period.cost_total || 0) === 0) {
+        if (auditRepo) {
+          noiseEngine.recordHealthySkip({
+            category: reportType,
+            event_type: `report_${reportType}`,
+            fingerprint: `report:${reportType}`,
+            reason: '周期内无异常且零消耗，按 skip_if_unchanged 跳过',
+            title: `[${reportType}] 无变化跳过`,
+            now: nowMs,
+          })
+        }
+        return { ok: true, skipped: true, reason: 'unchanged' }
+      }
+    }
+    const message = renderReportMessage(reportType, opSnap, config, {
+      baseUrl: opts.baseUrl,
+      now: nowMs,
+      efficiency24h: eff24h,
+    })
+    const canSend = (force || config.enabled) && (typeof opts.send === 'function' || notifyChannelsReady(config).any)
+    if (!canSend) return { ok: false, error: 'no_channel' }
+    const out = await dispatchWithAudit(message, {
+      category: reportType,
+      event_type: `report_${reportType}`,
+      severity: 'info',
+      platform: 'all',
+      fingerprint: `report:${reportType}`,
+      title: message.title,
+      reason: force ? '手动立即发送报表' : '定时报表触发',
+    })
+    if (!out.ok && out.error) lastError = out.error
+    else if (out.ok) lastError = null
+    return {
+      ok: out.ok,
+      type: reportType,
+      title: message.title,
+      error: out.error,
+      result: out.result,
+    }
+  }
+
+  const reportScheduler = createReportScheduler({
+    repo: auditRepo,
+    now: nowFn,
+    onTrigger: (type, { force }) => sendReport(type, { force }),
+  })
+
+  const preview = async (type = 'daily', extra = {}) => {
+    const opSnap = await buildOperationalSnapshot({ includeLongPeriods: type === 'weekly' || type === 'monthly' })
+    const nowMs = nowFn()
+    const eff24h = auditRepo ? auditRepo.getSummary({ range: '24h', now: nowMs }) : null
+    return renderNotifyPreview(type, opSnap, config, {
+      baseUrl: opts.baseUrl,
+      now: nowMs,
+      efficiency24h: eff24h,
+      ...extra,
+    })
+  }
+
+  const getEfficiency = (range = '24h') => {
+    if (!auditRepo) {
+      return {
+        range,
+        window_start: new Date(nowFn() - 86_400_000).toISOString(),
+        window_end: new Date(nowFn()).toISOString(),
+        kpi: {
+          total_evaluated: 0,
+          sent: 0,
+          failed: 0,
+          suppressed: 0,
+          suppressed_debounce: 0,
+          suppressed_dedup: 0,
+          suppressed_cooldown: 0,
+          suppressed_quiet_hours: 0,
+          merged: 0,
+          skipped_healthy: 0,
+          noise_reduced: 0,
+          noise_reduction_rate: 0,
+          delivery_success_rate: 1,
+          effective_signal_rate: 0,
+          debounce_suppression_rate: 0,
+          active_incidents: 0,
+        },
+        series: [],
+        by_decision: [],
+        by_event_type: [],
+        by_platform: [],
+        active_incidents: [],
+      }
+    }
+    return auditRepo.getEfficiency({ range, now: nowFn() })
+  }
+
+  const listDeliveries = (params = {}) => {
+    if (!auditRepo) return { items: [], next_cursor: null, has_more: false }
+    return auditRepo.listDeliveries(params)
+  }
 
   const getConfig = () => config
   const getSnapshot = () => snapshot
-  const getStatus = () => ({
-    config: publicNotifyConfig(config),
-    snapshot,
-    last_events: lastEvents,
-    last_error: lastError,
-    last_run_at: lastRunAt ? new Date(lastRunAt).toISOString() : null,
-    channels: notifyChannelsReady(config),
-  })
+  const getStatus = () => {
+    const summary24h = auditRepo ? auditRepo.getSummary({ range: '24h', now: nowFn() }) : null
+    return {
+      config: publicNotifyConfig(config),
+      snapshot,
+      last_events: lastEvents,
+      last_error: lastError,
+      last_run_at: lastRunAt ? new Date(lastRunAt).toISOString() : null,
+      channels: notifyChannelsReady(config),
+      summary_24h: summary24h,
+      active_incidents: summary24h?.active_incidents ?? 0,
+      next_reports: reportScheduler.nextRuns(),
+    }
+  }
 
   const allowed = (type, now) => {
     const prev = lastSent.get(type) || 0
@@ -895,11 +1605,17 @@ export function createNotifyMonitor(opts = {}) {
     inflight = (async () => {
       const started = nowFn()
       lastRunAt = started
+      if (auditRepo && started - lastPruneAt >= 86_400_000) {
+        lastPruneAt = started
+        try {
+          auditRepo.pruneDeliveries({ retentionDays: 30, now: started })
+        } catch {}
+      }
       let deliveryError = null
       let delivered = false
       const poolSnapshot = typeof opts.snapshot === 'function' ? await opts.snapshot() : null
       const prev = snapshot
-      const next = poolSnapshot ? { ...poolSnapshot } : null
+      let next = poolSnapshot ? { ...poolSnapshot } : null
       if (next && opts.vmSnapshot) {
         const previousVms = new Map((prev?.vms || []).map((vm) => [vm.id, vm]))
         next.vms = (await opts.vmSnapshot()).map((vm) => {
@@ -909,10 +1625,35 @@ export function createNotifyMonitor(opts = {}) {
             : vm
         })
       }
+      if (next && typeof opts.jevSnapshot === 'function') {
+        next.jev = await opts.jevSnapshot()
+      }
+      if (next && typeof opts.operationalSnapshot === 'function') {
+        try {
+          next = await opts.operationalSnapshot({ baseSnapshot: next, cfg: config, includeLongPeriods: false })
+        } catch {}
+      }
       snapshot = next
       const events = detectPoolNotifyEvents(prev, next, config)
-      if (digest || (config.events.digest && (!prev || allowed('digest', started)))) {
+      const hasAnomalies = events.length > 0
+      const wantScheduledDigest = config.events.digest && (!prev || allowed('digest', started))
+      if (digest) {
         events.push({ type: 'digest', title: EVENT_TITLES.digest })
+      } else if (wantScheduledDigest) {
+        if (config.anti_noise?.skip_healthy_digest && !hasAnomalies) {
+          if (auditRepo) {
+            noiseEngine.recordHealthySkip({
+              category: 'digest',
+              event_type: 'digest',
+              fingerprint: 'digest:healthy',
+              reason: '账号池健康无异常，已跳过冗余巡检汇总',
+              title: EVENT_TITLES.digest,
+              now: started,
+            })
+          }
+        } else {
+          events.push({ type: 'digest', title: EVENT_TITLES.digest })
+        }
       }
       const currentVms = new Map((next?.vms || []).map((vm) => [vm.id, vm]))
       for (const [id] of pendingVmDown) {
@@ -934,30 +1675,72 @@ export function createNotifyMonitor(opts = {}) {
           if (event.type !== 'vm_down' && !force && !digest && !allowed(event.type, started)) continue
           const message = formatNotifyMessage(event, next, config, opts.baseUrl)
           const deliveryOptions = { channels: pendingVmDown.get(event.id)?.channels }
-          const sendFn = opts.send || ((msg, _event, extra) => dispatchNotify(config, msg, extra))
-          try {
-            const result = await sendFn(message, event, deliveryOptions)
-            lastSent.set(event.type, started)
-            const failedChannels = Array.isArray(result?.results)
-              ? result.results.filter((row) => row?.ok === false)
-              : []
-            if (result?.ok === false || failedChannels.length) {
-              deliveryError = String(
-                failedChannels.map((row) => row.error || 'notify_delivery_failed').join('; ') ||
-                  result?.error ||
-                  'notify_delivery_failed',
-              ).slice(0, 180)
-              if (event.type === 'vm_down' && failedChannels.length) {
-                pendingVmDown.get(event.id).channels = failedChannels.map((row) => row.channel)
-              }
-            } else {
-              if (event.type === 'vm_down') pendingVmDown.delete(event.id)
-              delivered = true
+          const out = await dispatchWithAudit(
+            message,
+            {
+              event,
+              category: event.type === 'digest' ? 'digest' : event.type.includes('recovered') ? 'recovery' : 'incident',
+              event_type: event.type,
+              severity:
+                event.type === 'pool_empty' || event.type === 'vm_down'
+                  ? 'p0'
+                  : event.type === 'digest'
+                    ? 'info'
+                    : 'p1',
+              platform: 'all',
+              fingerprint: event.id ? `${event.type}:${event.id}` : event.type,
+              title: message.title,
+            },
+            deliveryOptions,
+          )
+          lastSent.set(event.type, started)
+          if (!out.ok) {
+            deliveryError = out.error || 'notify_delivery_failed'
+            if (event.type === 'vm_down' && out.failedChannels.length) {
+              pendingVmDown.get(event.id).channels = out.failedChannels.map((row) => row.channel)
             }
-            dispatched.push({ type: event.type, ok: result?.ok !== false && !failedChannels.length, result })
-          } catch (err) {
-            deliveryError = String(err?.message || err).slice(0, 180)
-            dispatched.push({ type: event.type, ok: false, error: deliveryError })
+          } else {
+            if (event.type === 'vm_down') pendingVmDown.delete(event.id)
+            delivered = true
+          }
+          dispatched.push({ type: event.type, ok: out.ok, result: out.result, ...(out.ok ? {} : { error: out.error }) })
+        }
+
+        // Evaluate enhanced operational signals (Anthropic 400, 3-platform pool, error spikes, host CPU/MEM/DISK)
+        if (next?.platforms || next?.servers || next?.anthropic_400_recent) {
+          const opSignals = detectOperationalSignals(next, config, started)
+          const { sendBatches, recoveries } = noiseEngine.evaluate(opSignals, { cfg: config, now: started })
+          for (const batch of sendBatches) {
+            const msg = renderIncidentMessage(batch.events, next, config, { baseUrl: opts.baseUrl })
+            const primary = batch.events[0]
+            const out = await dispatchWithAudit(msg, {
+              category: 'incident',
+              event_type: primary.event_type,
+              severity: batch.severity,
+              platform: batch.events.length === 1 ? primary.platform : 'all',
+              fingerprint: primary.fingerprint,
+              merged_count: batch.mergedCount,
+              title: msg.title,
+              reason: batch.mergedCount > 1 ? `同窗聚合 ${batch.mergedCount} 项事故` : primary.reason || null,
+            })
+            if (!out.ok) deliveryError = out.error || 'notify_delivery_failed'
+            else delivered = true
+            dispatched.push({ type: primary.event_type, ok: out.ok, merged: batch.mergedCount, result: out.result })
+          }
+          for (const recEv of recoveries) {
+            const msg = renderRecoveryMessage(recEv, next, config, { baseUrl: opts.baseUrl })
+            const out = await dispatchWithAudit(msg, {
+              category: 'recovery',
+              event_type: `${recEv.event_type}_recovered`,
+              severity: 'info',
+              platform: recEv.platform || 'all',
+              fingerprint: recEv.fingerprint,
+              title: msg.title,
+              reason: '配对恢复通知',
+            })
+            if (!out.ok) deliveryError = out.error || 'notify_delivery_failed'
+            else delivered = true
+            dispatched.push({ type: `${recEv.event_type}_recovered`, ok: out.ok, result: out.result })
           }
         }
       }
@@ -977,6 +1760,7 @@ export function createNotifyMonitor(opts = {}) {
       clearInterval(timer)
       timer = null
     }
+    reportScheduler.stop()
   }
 
   const start = ({ immediate = false } = {}) => {
@@ -986,6 +1770,7 @@ export function createNotifyMonitor(opts = {}) {
       runOnce().catch(() => {})
     }, config.interval_sec * 1000)
     if (typeof timer.unref === 'function') timer.unref()
+    reportScheduler.start(config)
     if (immediate && config.run_on_start) {
       queueMicrotask(() => {
         runOnce().catch(() => {})
@@ -1006,6 +1791,10 @@ export function createNotifyMonitor(opts = {}) {
     getSnapshot,
     getStatus,
     runOnce,
+    sendReport,
+    preview,
+    getEfficiency,
+    listDeliveries,
     start,
     stop,
   }

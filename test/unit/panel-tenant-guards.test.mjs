@@ -24,8 +24,12 @@ const { parseAllowedVms } = await import('../../src/lib/admin/key-scope.mjs')
 const { parseKeyAllowedModels } = await import('../../src/lib/admin/key-models.mjs')
 const { createVmPool } = await import('../../src/lib/admin/vm-pools.mjs')
 const { VmPoolsRepo } = await import('../../src/lib/db/repos/vm-pools-repo.mjs')
-const { createDatabase } = await import('../../src/lib/db/database.mjs')
+const { openDatabase, closeDatabase } = await import('../../src/lib/db/database.mjs')
 const { createPanelSession, verifyPanelSession } = await import('../../src/lib/core/security.mjs')
+const { beginTwoFactorSetup, clearAttempts, confirmTwoFactorSetup, isTwoFactorEnabled, twoFactorStatus } = await import(
+  '../../src/lib/core/panel-2fa.mjs'
+)
+const { generateCode } = await import('../../src/lib/core/totp.mjs')
 const { readCodexAccounts, upsertCodexAccount } = await import('../../src/lib/vm/codex-slot.mjs')
 
 const TENANT = { panelUser: 'tenant', panelRole: 'user', panelUserId: 'u-1' }
@@ -541,9 +545,12 @@ test('tenant key create/patch vm_pool_id guard; admin can set pool', async (t) =
 
 function usersFixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-tenant-guards-users-'))
-  const db = createDatabase({ dataDir: dir })
+  // The user routes read the 2FA flag through a bare `SettingsRepo()`, which
+  // resolves the process-wide handle, so a detached `createDatabase()` is not
+  // enough here. Close it afterwards so the handle does not outlive the test.
+  const db = openDatabase({ dataDir: dir })
   t.after(() => {
-    db.close()
+    closeDatabase()
     fs.rmSync(dir, { recursive: true, force: true })
   })
   const panelUsers = new PanelUserStore({ db })
@@ -576,6 +583,48 @@ test('unrelated user edits keep sessions alive', async (t) => {
   )
   assert.equal(out.status, 200, JSON.stringify(out.body))
   assert.equal(verifyPanelSession(token)?.user, 'quota')
+})
+
+test('deleting a user via route clears its 2FA enrollment and sessions', async (t) => {
+  const panelUsers = usersFixture(t)
+  const root = makeProject(t)
+  const call = (who, body, method, url) => makeHandler(root, who, body, { panelUsers }).call(method, url)
+
+  const tenant = panelUsers.create({ username: 'twofa-user', password: 'tenant-pass', role: 'user' })
+  t.after(() => clearAttempts(tenant.username))
+  const { secret } = beginTwoFactorSetup(tenant.username)
+  confirmTwoFactorSetup(tenant.username, generateCode(secret, new Date()))
+  const session = createPanelSession(tenant.username, { role: 'user' })
+
+  const beforeList = await call(ADMIN, null, 'GET', '/api/panel/users')
+  assert.equal(beforeList.status, 200)
+  assert.equal(beforeList.body.data.items.find((u) => u.id === tenant.id)?.two_factor, true)
+  assert.equal(isTwoFactorEnabled(tenant.username), true)
+
+  const del = await call(ADMIN, null, 'DELETE', `/api/panel/users/${tenant.id}`)
+  assert.equal(del.status, 200, JSON.stringify(del.body))
+  assert.equal(verifyPanelSession(session), null)
+  assert.equal(isTwoFactorEnabled(tenant.username), false)
+  assert.deepEqual(twoFactorStatus(tenant.username), {
+    enabled: false,
+    pending: false,
+    confirmed_at: null,
+    recovery_total: 0,
+    recovery_remaining: 0,
+    digits: 6,
+    period: 30,
+  })
+
+  // Recreating a user with the same username must not inherit the deleted user's 2FA.
+  const recreated = await call(
+    ADMIN,
+    { username: tenant.username, password: 'new-tenant-pass', role: 'super' },
+    'POST',
+    '/api/panel/users',
+  )
+  assert.equal(recreated.status, 201, JSON.stringify(recreated.body))
+  const afterList = await call(ADMIN, null, 'GET', '/api/panel/users')
+  assert.equal(afterList.body.data.items.find((u) => u.id === recreated.body.data.item.id)?.two_factor, false)
 })
 
 test('admin user routes show, set and validate user concurrency', async (t) => {
@@ -688,4 +737,20 @@ test('tenant test-models: own slot lists models, foreign slot 404s, refresh neve
   const admin = await makeHandler(root, ADMIN, null).call('GET', '/api/panel/test-models?vm_id=vm-other&refresh=1')
   assert.equal(admin.status, 200)
   assert.ok(dials > 0, 'admin refresh still goes live')
+})
+
+test('active usage query enforces slot ownership before reading credentials', async (t) => {
+  const root = makeProject(t)
+  claudeVm(root, 'vm-mine', 'u-1')
+  claudeVm(root, 'vm-other', 'u-2')
+  const url = (id) => `/api/panel/vms/${id}/usage/query`
+  const foreign = await makeHandler(root, TENANT, {}).call('POST', url('vm-other'))
+  assert.equal(foreign.status, 404)
+  const own = await makeHandler(root, TENANT, {}).call('POST', url('vm-mine'))
+  assert.equal(own.status, 400)
+  assert.equal(own.body.error.code, 'no_oauth_token')
+  const missing = await makeHandler(root, ADMIN, {}).call('POST', url('vm-missing'))
+  assert.equal(missing.status, 404)
+  const denied = await makeHandler(root, { ...TENANT, panelRole: 'super' }, {}).call('POST', url('vm-mine'))
+  assert.equal(denied.status, 403)
 })

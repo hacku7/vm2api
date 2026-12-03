@@ -1,10 +1,13 @@
 import { test } from 'node:test'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import {
   normalizeNotifyConfig,
+  validateNotifyRoutingPatch,
   mergeNotifyConfig,
   publicNotifyConfig,
-  publicRoutingNotify,
+  publicRoutingConfig,
   summarizePoolAvailability,
   detectPoolNotifyEvents,
   DEFAULT_NOTIFY,
@@ -20,12 +23,14 @@ import {
 } from '../../src/lib/admin/notify.mjs'
 
 test('normalize fills defaults and clamps', () => {
-  const n = normalizeNotifyConfig({ interval_sec: 3, min_available: 0, email: { port: 0 } })
+  const n = normalizeNotifyConfig({ interval_sec: 3, cooldown_sec: -5, min_available: 0, email: { port: '' } })
   assert.equal(n.enabled, false)
   assert.equal(n.interval_sec, 15)
+  assert.equal(n.cooldown_sec, 30)
   assert.equal(n.min_available, 1)
   assert.equal(n.digest_sec, 21600)
   assert.equal(n.email.port, 587)
+  assert.equal(normalizeNotifyConfig({ email: { port: 0 } }).email.port, 1)
   assert.equal(n.events.pool_empty, true)
   assert.equal(n.events.digest, true)
   assert.equal(n.events.revoked, true)
@@ -58,8 +63,8 @@ test('merge keeps secrets when the panel sends empty or mask', () => {
   assert.equal(pub.telegram.bot_token_set, true)
 })
 
-test('publicRoutingNotify redacts notify secrets and keeps routing fields', () => {
-  const pub = publicRoutingNotify({
+test('publicRoutingConfig redacts notify secrets and keeps routing fields', () => {
+  const pub = publicRoutingConfig({
     concurrency: 4,
     notify: {
       enabled: true,
@@ -72,6 +77,193 @@ test('publicRoutingNotify redacts notify secrets and keeps routing fields', () =
   assert.equal(pub.notify.email.pass_set, true)
   assert.equal(pub.notify.telegram.bot_token, '')
   assert.equal(pub.notify.telegram.bot_token_set, true)
+})
+
+const feishuWebhook = 'https://open.feishu.cn/open-apis/bot/v2/hook/test-webhook'
+const larkWebhook = 'https://open.larksuite.com/open-apis/bot/v2/hook/test-webhook'
+
+test('notification settings accept only official Feishu and Lark robot addresses', () => {
+  for (const webhook of ['', SECRET_KEEP, feishuWebhook, larkWebhook]) {
+    assert.doesNotThrow(() => validateNotifyRoutingPatch({ notify: { feishu: { webhook } } }))
+  }
+  for (const webhook of [
+    'http://open.larksuite.com/open-apis/bot/v2/hook/test-webhook',
+    'https://open.larksuite.com.example.test/open-apis/bot/v2/hook/test-webhook',
+    larkWebhook + '?extra=1',
+    larkWebhook + '/extra',
+  ]) {
+    assert.throws(() => validateNotifyRoutingPatch({ notify: { feishu: { webhook } } }), {
+      code: 'invalid_feishu_webhook',
+    })
+  }
+})
+
+test('Feishu settings keep and redact credentials and allow removing the signature secret', () => {
+  const config = mergeNotifyConfig(
+    { feishu: { enabled: true, webhook: feishuWebhook, secret: 'test-secret' } },
+    { feishu: { webhook: '', secret: SECRET_KEEP } },
+  )
+  assert.equal(config.feishu.webhook, feishuWebhook)
+  assert.equal(config.feishu.secret, 'test-secret')
+  assert.deepEqual(publicRoutingConfig({ notify: config }).notify.feishu, {
+    enabled: true,
+    webhook: '',
+    webhook_set: true,
+    secret: '',
+    secret_set: true,
+  })
+  assert.equal(mergeNotifyConfig(config, { feishu: { clear_secret: true } }).feishu.secret, '')
+  assert.equal(notifyChannelsReady(config).feishu, true)
+  assert.equal(notifyChannelsReady({ feishu: { enabled: true, webhook: feishuWebhook + '?extra=1' } }).any, false)
+})
+
+test('Feishu manual test can use unsaved settings and sends a compact signed card', async () => {
+  const config = normalizeNotifyConfig({ feishu: { webhook: feishuWebhook, secret: 'test-secret' } })
+  const result = await sendNotifyTest(config, 'feishu', {
+    title: '飞书测试',
+    fetch: async (url, options) => {
+      assert.equal(url, feishuWebhook)
+      assert.equal(options.method, 'POST')
+      assert.equal(options.redirect, 'error')
+      const payload = JSON.parse(options.body)
+      assert.equal(payload.msg_type, 'interactive')
+      assert.equal(payload.card.schema, '2.0')
+      assert.equal(payload.card.header.title.content, '飞书测试')
+      assert.equal(payload.card.header.template, 'blue')
+      assert.match(payload.card.body.elements[0].text.content, /测试通知/)
+      assert.doesNotMatch(JSON.stringify(payload.card), /凭证 0|429 0|今日 \$0/)
+      assert.match(payload.timestamp, /^\d+$/)
+      assert.equal(payload.sign, createHmac('sha256', `${payload.timestamp}\ntest-secret`).digest('base64'))
+      return Response.json({ code: 0 })
+    },
+  })
+  assert.deepEqual(result, { ok: true, channel: 'feishu' })
+})
+
+test('Feishu regular dispatch recognizes provider errors and omits secrets from the result', async () => {
+  const config = normalizeNotifyConfig({ feishu: { enabled: true, webhook: feishuWebhook } })
+  const result = await dispatchNotify(
+    config,
+    { text: 'a'.repeat(5000) },
+    {
+      channels: ['feishu'],
+      fetch: async (_url, options) => {
+        const payload = JSON.parse(options.body)
+        assert.equal(payload.sign, undefined)
+        assert.ok(Buffer.byteLength(payload.card.body.elements[0].text.content) <= 3000)
+        return Response.json({ code: 19024, msg: feishuWebhook })
+      },
+    },
+  )
+  assert.deepEqual(result, {
+    ok: false,
+    results: [{ ok: false, channel: 'feishu', error: '飞书机器人拒绝请求，请检查关键词设置' }],
+  })
+  await assert.rejects(sendNotifyTest(config, 'feishu', { fetch: async () => Response.json({}) }), /无效响应/)
+  await assert.rejects(sendNotifyTest({ feishu: { webhook: 'https://example.test/' } }, 'feishu'), /飞书或 Lark/)
+})
+
+test('Lark receives the same card payload and can render metrics without pool details', async () => {
+  const config = normalizeNotifyConfig({ feishu: { enabled: true, webhook: larkWebhook } })
+  assert.equal(notifyChannelsReady(config).feishu, true)
+  const result = await dispatchNotify(
+    config,
+    { title: '账号池汇报', metrics: [['可用', 3]] },
+    {
+      fetch: async (url, options) => {
+        assert.equal(url, larkWebhook)
+        const { card } = JSON.parse(options.body)
+        assert.equal(card.body.elements[0].columns[0].elements[0].content, '**3**\n可用')
+        return Response.json({ code: 0 })
+      },
+    },
+  )
+  assert.deepEqual(result, { ok: true, results: [{ ok: true, channel: 'feishu' }] })
+})
+
+test('Feishu delivery exposes safe DNS, TLS, and timeout diagnostics', async () => {
+  const config = normalizeNotifyConfig({ feishu: { enabled: true, webhook: feishuWebhook } })
+  for (const [code, message] of [
+    ['ENOTFOUND', 'DNS 解析失败'],
+    ['CERT_HAS_EXPIRED', 'TLS 校验失败'],
+    ['UND_ERR_CONNECT_TIMEOUT', '请求超时'],
+  ]) {
+    const result = await dispatchNotify(
+      config,
+      { text: 'test' },
+      {
+        fetch: async () => {
+          throw new TypeError(feishuWebhook, { cause: Object.assign(new Error(feishuWebhook), { code }) })
+        },
+      },
+    )
+    assert.deepEqual(result.results, [{ ok: false, channel: 'feishu', error: `飞书 / Lark Webhook ${message}` }])
+  }
+})
+
+test('Feishu delivery propagates caller cancellation during the response body', async () => {
+  const config = normalizeNotifyConfig({ feishu: { enabled: true, webhook: feishuWebhook } })
+  const controller = new AbortController()
+  const reason = new DOMException('test aborted', 'AbortError')
+  await assert.rejects(
+    dispatchNotify(
+      config,
+      { text: 'test' },
+      {
+        signal: controller.signal,
+        fetch: async (_url, { signal }) => ({
+          ok: true,
+          text: async () => {
+            controller.abort(reason)
+            signal.throwIfAborted()
+          },
+        }),
+      },
+    ),
+    (error) => error === reason,
+  )
+})
+
+test('Feishu outage cards put incident details ahead of metrics and link to the console', async () => {
+  const config = normalizeNotifyConfig({
+    console_url: 'https://panel.example/cc/',
+    feishu: { enabled: true, webhook: feishuWebhook },
+  })
+  const message = formatNotifyMessage(
+    { type: 'vm_down', id: 'vm-01', node_id: 'node-01', reason: 'node_offline' },
+    {
+      available: 2,
+      online: 2,
+      unavailable: 1,
+      with_token: 3,
+      total: 3,
+      today: { requests: 128, tokens: 92000, cost: 2.48, sla: 0.992, errors: 1, status_429: 1 },
+    },
+    config,
+  )
+  const result = await dispatchNotify(config, message, {
+    fetch: async (_url, options) => {
+      const { card } = JSON.parse(options.body)
+      const elements = card.body.elements
+      assert.equal(card.header.template, 'red')
+      assert.equal(elements[0].content, '**事件详情**')
+      assert.match(elements[1].text.content, /vm-01\n节点 node-01\n原因 node_offline/)
+      assert.equal(elements[2].tag, 'hr')
+      assert.equal(elements[3].columns.length, 3)
+      const tables = elements.filter(({ tag }) => tag === 'table')
+      assert.equal(tables.length, 2)
+      assert.equal(tables[0].header_style.bold, true)
+      assert.deepEqual(
+        tables[0].columns.map(({ display_name }) => display_name),
+        ['请求量', 'Token', '费用'],
+      )
+      assert.deepEqual(tables[0].rows, [{ value_0: '128', value_1: '92.0k', value_2: '$2.48' }])
+      assert.deepEqual(tables[1].rows, [{ value_0: '99.2%', value_1: '1', value_2: '1 / 0' }])
+      assert.equal(elements.at(-1).behaviors[0].default_url, 'https://panel.example/cc#/cluster')
+      return Response.json({ StatusCode: 0 })
+    },
+  })
+  assert.deepEqual(result, { ok: true, results: [{ ok: true, channel: 'feishu' }] })
 })
 
 test('summarize matches overview usable口径', () => {
@@ -222,14 +414,14 @@ test('format message stays Chinese and includes console url', () => {
   assert.match(msg.text, /vm-04 d@x 无效凭证/)
   assert.doesNotMatch(msg.text, /vm-03 c@x/)
   assert.doesNotMatch(msg.text, /^不可用$/m)
-  assert.match(msg.text, /http:\/\/127\.0\.0\.1:8787\/#\/cluster/)
+  assert.match(msg.text, /http:\/\/127\.0\.0\.1:8787\/cc#\/cluster/)
   const custom = formatNotifyMessage(
     { type: 'pool_empty' },
     snap,
     normalizeNotifyConfig({ console_url: 'https://panel.example/' }),
     'http://127.0.0.1:8787',
   )
-  assert.match(custom.text, /https:\/\/panel\.example\/#\/cluster/)
+  assert.match(custom.text, /https:\/\/panel\.example\/cc#\/cluster/)
   assert.doesNotMatch(formatNotifyMessage({ type: 'pool_empty' }, snap).text, /#\/cluster/)
   assert.match(msg.subject, /KIN/)
 })
@@ -432,4 +624,876 @@ test('dispatch includes wecom and the test helper routes to it', async () => {
     snapshot: summarizePoolAvailability([]),
   })
   assert.equal(out.channel, 'wecom')
+})
+
+test('jev notify events default to enabled, edge-trigger, and respect event toggles', () => {
+  const defaults = normalizeNotifyConfig({})
+  assert.equal(defaults.events.jev_paused, true)
+  assert.equal(defaults.events.jev_resumed, true)
+  assert.equal(defaults.events.jev_http_400_burst, true)
+
+  const baseSnap = summarizePoolAvailability([])
+  const okJev = {
+    enabled: true,
+    total_keys: 1,
+    active_keys: 1,
+    paused: [],
+    http_400: { count: 0, window_sec: 600, threshold: 20, first_at: null, last_at: null, key_fingerprints: [] },
+  }
+  const pausedRow = {
+    key_fingerprint: 'a1b2c3d4e5f6',
+    masked_key: 'apik********f8e2',
+    reason: 'overloaded',
+    http_status: 529,
+    at: '2026-11-26T00:37:46.000Z',
+    until: '2026-11-26T00:38:16.000Z',
+    seconds_left: 30,
+  }
+  const pausedSnap = {
+    ...baseSnap,
+    jev: { ...okJev, active_keys: 0, paused: [pausedRow] },
+  }
+  const healthySnap = { ...baseSnap, jev: okJev }
+
+  // Healthy -> paused fires jev_paused once
+  const pausedEvents = detectPoolNotifyEvents(healthySnap, pausedSnap, defaults)
+  assert.deepEqual(
+    pausedEvents.map((e) => e.type),
+    ['jev_paused'],
+  )
+  // Still paused does not repeat
+  assert.deepEqual(detectPoolNotifyEvents(pausedSnap, pausedSnap, defaults), [])
+
+  // Paused -> healthy fires jev_resumed once
+  const resumedEvents = detectPoolNotifyEvents(pausedSnap, healthySnap, defaults)
+  assert.deepEqual(
+    resumedEvents.map((e) => e.type),
+    ['jev_resumed'],
+  )
+
+  // Disabled switches suppress events
+  const muted = normalizeNotifyConfig({
+    events: { jev_paused: false, jev_resumed: false, jev_http_400_burst: false },
+  })
+  assert.deepEqual(detectPoolNotifyEvents(healthySnap, pausedSnap, muted), [])
+  assert.deepEqual(detectPoolNotifyEvents(pausedSnap, healthySnap, muted), [])
+
+  // 400 burst: 19 -> 20 triggers once, 20 -> 25 does not repeat, 10 -> 20 triggers again
+  const make400Snap = (count) => ({
+    ...baseSnap,
+    jev: {
+      ...okJev,
+      http_400: {
+        count,
+        window_sec: 600,
+        threshold: 20,
+        first_at: '2026-11-26T00:16:11.000Z',
+        last_at: '2026-11-26T00:37:18.000Z',
+        key_fingerprints: ['a1b2c3d4e5f6'],
+      },
+    },
+  })
+  assert.deepEqual(detectPoolNotifyEvents(make400Snap(18), make400Snap(19), defaults), [])
+  const burst1 = detectPoolNotifyEvents(make400Snap(19), make400Snap(20), defaults)
+  assert.deepEqual(
+    burst1.map((e) => e.type),
+    ['jev_http_400_burst'],
+  )
+  assert.deepEqual(detectPoolNotifyEvents(make400Snap(20), make400Snap(25), defaults), [])
+  assert.deepEqual(detectPoolNotifyEvents(make400Snap(19), make400Snap(20), muted), [])
+  const burst2 = detectPoolNotifyEvents(make400Snap(10), make400Snap(20), defaults)
+  assert.deepEqual(
+    burst2.map((e) => e.type),
+    ['jev_http_400_burst'],
+  )
+})
+
+test('jev notify formatting covers cooling, permanent pause, resume, and 400 burst', () => {
+  const snap = summarizePoolAvailability([])
+  const coolingMsg = formatNotifyMessage(
+    {
+      type: 'jev_paused',
+      key_fingerprint: 'a1b2c3d4e5f6',
+      masked_key: 'apik********f8e2',
+      reason: 'overloaded',
+      http_status: 529,
+      until: '2026-11-26T00:38:16.000Z',
+      seconds_left: 30,
+      active_keys: 0,
+      total_keys: 1,
+    },
+    snap,
+  )
+  assert.match(coolingMsg.text, /审核密钥已暂停/)
+  assert.match(coolingMsg.text, /apik\*{8}f8e2/)
+  assert.match(coolingMsg.text, /529（过载）/)
+  assert.match(coolingMsg.text, /自动恢复 30 秒后重试/)
+  assert.match(coolingMsg.text, /可用密钥 0 \/ 1/)
+
+  const permMsg = formatNotifyMessage(
+    {
+      type: 'jev_paused',
+      key_fingerprint: 'a1b2c3d4e5f6',
+      masked_key: 'apik********f8e2',
+      reason: 'auth',
+      http_status: 401,
+      until: null,
+      seconds_left: null,
+      active_keys: 0,
+      total_keys: 1,
+    },
+    snap,
+  )
+  assert.match(permMsg.text, /401（凭据失效）/)
+  assert.match(permMsg.text, /需人工恢复/)
+
+  const resumeMsg = formatNotifyMessage(
+    {
+      type: 'jev_resumed',
+      key_fingerprint: 'a1b2c3d4e5f6',
+      masked_key: 'apik********f8e2',
+      active_keys: 1,
+      total_keys: 1,
+    },
+    snap,
+  )
+  assert.match(resumeMsg.text, /审核密钥已恢复/)
+  assert.match(resumeMsg.text, /已恢复调用/)
+  assert.match(resumeMsg.text, /可用密钥 1 \/ 1/)
+
+  const burstMsg = formatNotifyMessage(
+    {
+      type: 'jev_http_400_burst',
+      count: 25,
+      window_sec: 600,
+      first_at: '2026-11-26T00:16:11.000Z',
+      last_at: '2026-11-26T00:37:18.000Z',
+      key_fingerprints: ['a1b2c3d4e5f6'],
+    },
+    snap,
+  )
+  assert.match(burstMsg.text, /审核上游 400 突增/)
+  assert.match(burstMsg.text, /10 分钟内 25 次 400/)
+  assert.match(burstMsg.text, /a1b2c3d4e5f6/)
+})
+
+test('notify monitor polls jevSnapshot and dispatches jev_paused then jev_resumed', async () => {
+  const jevStates = [
+    {
+      enabled: true,
+      total_keys: 1,
+      active_keys: 1,
+      paused: [],
+      http_400: { count: 0, window_sec: 600, threshold: 20, first_at: null, last_at: null, key_fingerprints: [] },
+    },
+    {
+      enabled: true,
+      total_keys: 1,
+      active_keys: 0,
+      paused: [
+        {
+          key_fingerprint: 'deadbeef1234',
+          masked_key: 'apik********f8e2',
+          reason: 'overloaded',
+          http_status: 529,
+          at: '2026-11-26T00:37:46.000Z',
+          until: '2026-11-26T00:38:16.000Z',
+          seconds_left: 30,
+        },
+      ],
+      http_400: { count: 0, window_sec: 600, threshold: 20, first_at: null, last_at: null, key_fingerprints: [] },
+    },
+    {
+      enabled: true,
+      total_keys: 1,
+      active_keys: 1,
+      paused: [],
+      http_400: { count: 0, window_sec: 600, threshold: 20, first_at: null, last_at: null, key_fingerprints: [] },
+    },
+  ]
+  let idx = 0
+  const sent = []
+  const monitor = createNotifyMonitor({
+    config: {
+      enabled: true,
+      cooldown_sec: 300,
+      events: {
+        digest: false,
+        pool_empty: false,
+        pool_low: false,
+        pool_recovered: false,
+        revoked: false,
+        invalid: false,
+        jev_paused: true,
+        jev_resumed: true,
+        jev_http_400_burst: true,
+      },
+    },
+    snapshot: async () => summarizePoolAvailability([]),
+    jevSnapshot: () => jevStates[Math.min(idx++, jevStates.length - 1)],
+    send: async (_msg, event) => {
+      sent.push(event.type)
+      return { ok: true }
+    },
+  })
+  await monitor.runOnce()
+  await monitor.runOnce()
+  await monitor.runOnce()
+  assert.deepEqual(sent, ['jev_paused', 'jev_resumed'])
+})
+
+test('7-stage noise engine: debounce, dedup, cooldown escalation, quiet hours, coalescing, and paired recovery', async () => {
+  const { createNoiseEngine, isWithinQuietHours } = await import('../../src/lib/admin/notify/noise-engine.mjs')
+  const engine = createNoiseEngine()
+  const baseCfg = {
+    timezone: 'Asia/Shanghai',
+    cooldown_sec: 1800,
+    anti_noise: {
+      debounce_sec: 120,
+      aggregate_window_sec: 30,
+      escalation_multiplier: 1.5,
+      quiet_hours: { enabled: false, start: '00:00', end: '08:00', allow_p0: true },
+    },
+  }
+
+  // 1. Debounce: first seen -> suppressed_debounce; clears before debounce_sec -> NO recovery
+  const t0 = Date.parse('2026-12-03T02:00:00Z')
+  const sigA = {
+    fingerprint: 'anthropic_400:2026-12-03T02',
+    event_type: 'anthropic_400_burst',
+    severity: 'p1',
+    platform: 'anthropic',
+    title: 'Anthropic 上游 400 突增',
+    value: 24,
+    debounce_sec: 60,
+  }
+  const r1 = engine.evaluate([sigA], { cfg: baseCfg, now: t0 })
+  assert.equal(r1.sendBatches.length, 0)
+  assert.equal(r1.decisions[0].decision, 'suppressed_debounce')
+
+  const rSelfHeal = engine.evaluate([], { cfg: baseCfg, now: t0 + 30_000 })
+  assert.equal(rSelfHeal.recoveries.length, 0, 'self-healed debounce must NOT emit recovery')
+
+  // 2. Fires after debounce_sec, then dedups, then escalates on >=1.5x
+  engine.evaluate([sigA], { cfg: baseCfg, now: t0 + 60_000 })
+  const rFire = engine.evaluate([sigA], { cfg: baseCfg, now: t0 + 130_000 })
+  assert.equal(rFire.sendBatches.length, 1)
+
+  const rDedup = engine.evaluate([sigA], { cfg: baseCfg, now: t0 + 190_000 })
+  assert.equal(rDedup.sendBatches.length, 0)
+  assert.equal(rDedup.decisions[0].decision, 'suppressed_dedup')
+
+  const rSmallInc = engine.evaluate([{ ...sigA, value: 30 }], { cfg: baseCfg, now: t0 + 250_000 })
+  assert.equal(rSmallInc.sendBatches.length, 0)
+  assert.equal(rSmallInc.decisions[0].decision, 'suppressed_cooldown')
+
+  const rEscalate = engine.evaluate([{ ...sigA, value: 40 }], { cfg: baseCfg, now: t0 + 310_000 })
+  assert.equal(rEscalate.sendBatches.length, 1, '>=1.5x worsening must escalate during cooldown')
+
+  // 3. Paired recovery fires ONLY because sent_count > 0
+  const rRec = engine.evaluate([], { cfg: baseCfg, now: t0 + 400_000 })
+  assert.equal(rRec.recoveries.length, 1)
+  assert.equal(rRec.recoveries[0].fingerprint, sigA.fingerprint)
+
+  // 4. Quiet hours: 02:00 CST (18:00Z prev day) suppresses P1, allows P0
+  const quietNow = Date.parse('2026-12-02T18:30:00Z') // 02:30 Asia/Shanghai
+  assert.equal(isWithinQuietHours(quietNow, { enabled: true, start: '00:00', end: '08:00' }, 'Asia/Shanghai'), true)
+  const quietCfg = {
+    ...baseCfg,
+    anti_noise: {
+      ...baseCfg.anti_noise,
+      quiet_hours: { enabled: true, start: '00:00', end: '08:00', allow_p0: true },
+    },
+  }
+  const rQuiet = engine.evaluate(
+    [
+      { fingerprint: 'p1:test', event_type: 'platform_pool_low', severity: 'p1', platform: 'openai', debounce_sec: 0 },
+      {
+        fingerprint: 'p0:test',
+        event_type: 'platform_pool_empty',
+        severity: 'p0',
+        platform: 'google',
+        debounce_sec: 0,
+      },
+    ],
+    { cfg: quietCfg, now: quietNow },
+  )
+  assert.equal(rQuiet.sendBatches.length, 1)
+  assert.equal(rQuiet.sendBatches[0].events[0].fingerprint, 'p0:test')
+  assert.equal(
+    rQuiet.decisions.some((d) => d.decision === 'suppressed_quiet_hours'),
+    true,
+  )
+
+  // Clearing quiet-suppressed P1 must NOT emit recovery (never sent!)
+  const rQuietRec = engine.evaluate([], { cfg: quietCfg, now: quietNow + 60_000 })
+  assert.equal(rQuietRec.recoveries.length, 1)
+  assert.equal(rQuietRec.recoveries[0].fingerprint, 'p0:test')
+
+  // 5. Batch coalescing merges simultaneous signals into 1 batch and audits secondary as merged
+  const rCoalesce = engine.evaluate(
+    [
+      {
+        fingerprint: 'batch:1',
+        event_type: 'platform_pool_empty',
+        severity: 'p0',
+        platform: 'anthropic',
+        debounce_sec: 0,
+      },
+      { fingerprint: 'batch:2', event_type: 'node_or_vm_down', severity: 'p0', platform: 'system', debounce_sec: 0 },
+    ],
+    { cfg: baseCfg, now: t0 + 900_000 },
+  )
+  assert.equal(rCoalesce.sendBatches.length, 1)
+  assert.equal(rCoalesce.sendBatches[0].mergedCount, 2)
+  assert.equal(
+    rCoalesce.decisions.some((d) => d.decision === 'merged'),
+    true,
+  )
+})
+
+test('3-platform snapshot (incl. Gemini), today_revoked SSOT dedup, and Anthropic 400 dual metrics', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { classifyPlatformAccounts, detectOperationalSignals, queryPeriodStats, queryTodayRevokedByPlatform } =
+    await import('../../src/lib/admin/notify/snapshot.mjs')
+  const { renderNotifyPreview } = await import('../../src/lib/admin/notify/templates.mjs')
+
+  const db = new DatabaseSync(':memory:')
+  db.exec(`
+    CREATE TABLE slot_identities (slot_id TEXT PRIMARY KEY, provider TEXT);
+    CREATE TABLE credential_lifecycles (
+      lifecycle_id TEXT PRIMARY KEY, credential_key TEXT, provider TEXT, status TEXT, ended_at TEXT
+    );
+    CREATE TABLE usage_logs (
+      id TEXT PRIMARY KEY, created_at TEXT, vm_id TEXT, model TEXT, status INTEGER,
+      upstream_status INTEGER, error_code TEXT, total_cost REAL
+    );
+    CREATE TABLE request_attempts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, attempt_no INTEGER,
+      vm_id TEXT, model TEXT, started_at TEXT, upstream_status INTEGER
+    );
+  `)
+
+  const now = Date.parse('2026-12-03T04:00:00Z') // 12:00 CST
+  const dayStartIso = '2026-12-02T16:00:00.000Z'
+  // Same credential_key revoked twice today -> deduplicated to 1; yesterday's revoked excluded
+  db.prepare(`INSERT INTO credential_lifecycles VALUES (?, ?, ?, ?, ?)`).run(
+    'lc1',
+    'cred-a',
+    'anthropic',
+    'revoked',
+    '2026-12-03T01:00:00.000Z',
+  )
+  db.prepare(`INSERT INTO credential_lifecycles VALUES (?, ?, ?, ?, ?)`).run(
+    'lc2',
+    'cred-a',
+    'anthropic',
+    'revoked',
+    '2026-12-03T02:00:00.000Z',
+  )
+  db.prepare(`INSERT INTO credential_lifecycles VALUES (?, ?, ?, ?, ?)`).run(
+    'lc3',
+    'cred-old',
+    'anthropic',
+    'revoked',
+    '2026-12-01T10:00:00.000Z',
+  )
+  db.prepare(`INSERT INTO credential_lifecycles VALUES (?, ?, ?, ?, ?)`).run(
+    'lc4',
+    'cred-g',
+    'gemini',
+    'revoked',
+    '2026-12-03T03:00:00.000Z',
+  )
+
+  const todayRevoked = queryTodayRevokedByPlatform({ db, dayStartIso })
+  assert.deepEqual(todayRevoked, { anthropic: 1, openai: 0, google: 1 })
+
+  const platforms = classifyPlatformAccounts({
+    vms: [
+      { id: 'vm-a1', kind: 'anthropic', has_token: true, availability: { key: 'ok', usable: true } },
+      { id: 'vm-a2', kind: 'anthropic', has_token: true, availability: { key: 'quota', usable: false } },
+      {
+        id: 'vm-a3',
+        kind: 'anthropic',
+        has_token: true,
+        availability: { key: 'bad', usable: false, reason: 'oauth_revoked', probed_at: '2026-12-03T03:00:00Z' },
+      },
+      { id: 'vm-c1', kind: 'codex', has_token: true, availability: { key: 'ok', usable: true } },
+    ],
+    geminiEnvs: [
+      { id: 'g-1', auth_state: 'authorized', enabled: true, healthy: true },
+      { id: 'g-2', auth_state: 'authorized', enabled: true, healthy: true, quota_exhausted: true },
+      {
+        id: 'g-3',
+        auth_state: 'authorized',
+        enabled: true,
+        healthy: true,
+        unschedulable_reason: 'reauth_required',
+        schedulable: false,
+      },
+    ],
+    todayRevokedByPlatform: todayRevoked,
+    now,
+  })
+
+  assert.equal(platforms.anthropic.valid, 1)
+  assert.equal(platforms.anthropic.limited, 1)
+  assert.equal(platforms.anthropic.invalid, 1)
+  assert.equal(platforms.anthropic.today_revoked, 1)
+  assert.equal(platforms.openai.valid, 1)
+  assert.equal(platforms.google.valid, 1)
+  assert.equal(platforms.google.limited, 1)
+  assert.equal(platforms.google.invalid, 1)
+  assert.equal(platforms.google.recoverable, 2) // 1 limited + 1 reauth_required
+  assert.equal(platforms.google.today_revoked, 1)
+
+  // Anthropic 400 dual metrics: 25 upstream attempts (request_attempts) vs 4 risk-audit (usage_logs)
+  db.prepare(`INSERT INTO slot_identities VALUES ('vm-a1', 'anthropic')`).run()
+  for (let i = 0; i < 4; i += 1) {
+    db.prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      `u-${i}`,
+      '2026-12-03T03:55:00.000Z',
+      'vm-a1',
+      'claude-sonnet-4-5',
+      400,
+      400,
+      null,
+      0.5,
+    )
+  }
+  for (let i = 0; i < 25; i += 1) {
+    db.prepare(
+      `INSERT INTO request_attempts (request_id, attempt_no, vm_id, model, started_at, upstream_status) VALUES (?, 1, 'vm-a1', 'claude-sonnet-4-5', ?, 400)`,
+    ).run(`req-${i}`, '2026-12-03T03:56:00.000Z')
+  }
+
+  const stats = queryPeriodStats({ db, sinceIso: dayStartIso, label: '今日' })
+  assert.equal(stats.anthropic_400.upstream_total, 25)
+  assert.equal(stats.anthropic_400.risk_audit, 4)
+
+  const snap = {
+    platforms,
+    periods: { daily: stats },
+    anthropic_400_recent: stats.anthropic_400,
+    rpm: { total: 42, by_platform: { anthropic: 25, openai: 10, google: 7 } },
+    servers: {
+      count: 1,
+      offline_count: 0,
+      nodes: [{ id: 'local', name: 'local', online: true, cpu_pct: 32, mem_pct: 55, disk_pct: 41 }],
+    },
+  }
+  const signals = detectOperationalSignals(
+    snap,
+    { thresholds: { anthropic_400_threshold: 20, anthropic_400_window_min: 10 } },
+    now,
+  )
+  const a400Sig = signals.find((s) => s.event_type === 'anthropic_400_burst')
+  assert.ok(a400Sig, 'must trigger anthropic_400_burst on upstream_total >= 20')
+  assert.equal(a400Sig.value, 25)
+
+  const preview = renderNotifyPreview('daily', snap, { timezone: 'Asia/Shanghai' }, { now })
+  assert.match(preview.html, /Anthropic 400/)
+  assert.match(preview.html, /上游全量/)
+  assert.match(preview.html, /风控审计/)
+  assert.equal(preview.parse_mode, 'HTML')
+  db.close()
+})
+
+test('NotifyAuditRepo SQLite read/write, efficiency KPI math, and cursor pagination', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const fs = await import('node:fs')
+  const { NotifyAuditRepo } = await import('../../src/lib/db/repos/notify-audit-repo.mjs')
+
+  const db = new DatabaseSync(':memory:')
+  const sql = fs.readFileSync(new URL('../../src/lib/db/migrations/080_notify_audit.sql', import.meta.url), 'utf8')
+  db.exec(sql)
+
+  const repo = new NotifyAuditRepo(db)
+  const now = Date.parse('2026-12-03T10:00:00Z')
+  repo.recordDelivery({
+    created_at: '2026-12-03T09:10:00.000Z',
+    category: 'incident',
+    event_type: 'anthropic_400_burst',
+    severity: 'p1',
+    platform: 'anthropic',
+    fingerprint: 'fp1',
+    decision: 'sent',
+    channel: 'telegram',
+    title: 'Alert 1',
+    latency_ms: 120,
+  })
+  repo.recordDelivery({
+    created_at: '2026-12-03T09:15:00.000Z',
+    category: 'incident',
+    event_type: 'anthropic_400_burst',
+    severity: 'p1',
+    platform: 'anthropic',
+    fingerprint: 'fp1',
+    decision: 'suppressed_debounce',
+    channel: 'all',
+    reason: 'debounce',
+  })
+  repo.recordDelivery({
+    created_at: '2026-12-03T09:20:00.000Z',
+    category: 'incident',
+    event_type: 'anthropic_400_burst',
+    severity: 'p1',
+    platform: 'anthropic',
+    fingerprint: 'fp1',
+    decision: 'suppressed_dedup',
+    channel: 'all',
+    reason: 'dedup',
+  })
+  repo.recordDelivery({
+    created_at: '2026-12-03T09:25:00.000Z',
+    category: 'incident',
+    event_type: 'server_resource_high',
+    severity: 'p2',
+    platform: 'system',
+    fingerprint: 'fp2',
+    decision: 'merged',
+    channel: 'all',
+    merged_count: 2,
+  })
+  repo.recordDelivery({
+    created_at: '2026-12-03T09:30:00.000Z',
+    category: 'daily',
+    event_type: 'report_daily',
+    severity: 'info',
+    platform: 'all',
+    fingerprint: 'report:daily',
+    decision: 'failed',
+    channel: 'telegram',
+    error_message: 'timeout',
+  })
+
+  repo.upsertIncidentState({
+    fingerprint: 'fp1',
+    event_type: 'anthropic_400_burst',
+    severity: 'p1',
+    platform: 'anthropic',
+    state: 'firing',
+    first_seen_at: '2026-12-03T09:05:00.000Z',
+    last_seen_at: '2026-12-03T09:20:00.000Z',
+    last_sent_at: '2026-12-03T09:10:00.000Z',
+    last_sent_value: 25,
+    sent_count: 1,
+  })
+
+  const eff = repo.getEfficiency({ range: '24h', now })
+  assert.equal(eff.kpi.total_evaluated, 5)
+  assert.equal(eff.kpi.sent, 1)
+  assert.equal(eff.kpi.failed, 1)
+  assert.equal(eff.kpi.noise_reduced, 3)
+  assert.equal(eff.kpi.noise_reduction_rate, 0.6)
+  assert.equal(eff.kpi.delivery_success_rate, 0.5)
+  assert.equal(eff.kpi.active_incidents, 1)
+  assert.equal(eff.series.length, 24)
+
+  const suppressedOnly = repo.listDeliveries({ decision: 'suppressed', limit: 10 })
+  assert.equal(suppressedOnly.items.length, 2)
+
+  const page1 = repo.listDeliveries({ limit: 2 })
+  assert.equal(page1.items.length, 2)
+  assert.equal(page1.has_more, true)
+  const page2 = repo.listDeliveries({ limit: 2, cursor: page1.next_cursor })
+  assert.equal(page2.items.length, 2)
+
+  db.close()
+})
+
+test('Telegram client: HTML escaping, <=4096 chunking, 429 retry_after, and proxy credential redaction', async () => {
+  const { escapeTelegramHtml, redactTelegramError, sendTelegramMessage, splitTelegramMessage } = await import(
+    '../../src/lib/admin/notify/telegram-client.mjs'
+  )
+
+  assert.equal(escapeTelegramHtml('<b>a & b</b>'), '&lt;b&gt;a &amp; b&lt;/b&gt;')
+
+  const longMsg = Array.from({ length: 120 }, (_, i) => `Line ${i}: ${'x'.repeat(50)}`).join('\n')
+  const chunks = splitTelegramMessage(longMsg, 4096)
+  assert.ok(chunks.length >= 2)
+  for (const c of chunks) assert.ok(c.length <= 4096)
+
+  const redacted = redactTelegramError(
+    'Failed connecting via http://admin:supersecret@127.0.0.1:7890 for bot123456:AAsecretTokenXYZ',
+    { bot_token: '123456:AAsecretTokenXYZ', proxy_url: 'http://admin:supersecret@127.0.0.1:7890' },
+  )
+  assert.equal(redacted.includes('supersecret'), false)
+  assert.equal(redacted.includes('AAsecretTokenXYZ'), false)
+
+  let calls = 0
+  const sleeps = []
+  const out = await sendTelegramMessage(
+    {
+      telegram: {
+        enabled: true,
+        bot_token: '123:ABC',
+        chat_id: '-10012345',
+        thread_id: '42',
+        parse_mode: 'HTML',
+        disable_notification_low: true,
+      },
+    },
+    { html: '<b>Hello</b>', severity: 'info' },
+    {
+      skipRateLimit: true,
+      sleep: async (ms) => sleeps.push(ms),
+      fetch: async (_url, init) => {
+        calls += 1
+        const body = JSON.parse(init.body)
+        assert.equal(body.parse_mode, 'HTML')
+        assert.equal(body.message_thread_id, 42)
+        assert.equal(body.disable_notification, true)
+        if (calls === 1) {
+          return {
+            ok: false,
+            status: 429,
+            text: async () => JSON.stringify({ ok: false, parameters: { retry_after: 1 } }),
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ ok: true, result: { message_id: 99 } }),
+        }
+      },
+    },
+  )
+  assert.equal(calls, 2)
+  assert.deepEqual(sleeps, [1000])
+  assert.equal(out.ok, true)
+  assert.deepEqual(out.message_ids, [99])
+})
+
+// GET /api/panel/notify/efficiency and /api/panel/notify/deliveries read their
+// query string from the panel handler's parsed URL; both used to reference an
+// undeclared `u` and threw ReferenceError on every call.
+function panelWith(notifyMonitor) {
+  let response = null
+  const panel = createPanelHandler({
+    cfg: { paths: {} },
+    routingConfig: { notify: {} },
+    notifyMonitor,
+    requireAuth(req) {
+      req.panelUser = 'operator'
+      req.panelRole = 'admin'
+      return true
+    },
+    json(_res, status, body) {
+      response = { status, body }
+    },
+  })
+  return async (pathAndQuery) => {
+    response = null
+    await panel({ method: 'GET', headers: {}, url: pathAndQuery }, {}, new URL(pathAndQuery, 'http://localhost'))
+    return response
+  }
+}
+
+test('notify efficiency passes the range query to the monitor', async () => {
+  const ranges = []
+  const get = panelWith({
+    getEfficiency(range) {
+      ranges.push(range)
+      return { range, totals: { sent: 3 } }
+    },
+  })
+  const withRange = await get('/api/panel/notify/efficiency?range=7d')
+  assert.equal(withRange.status, 200)
+  assert.deepEqual(withRange.body, { ok: true, data: { range: '7d', totals: { sent: 3 } } })
+  const defaulted = await get('/api/panel/notify/efficiency')
+  assert.equal(defaulted.status, 200)
+  assert.deepEqual(ranges, ['7d', '24h'])
+})
+
+test('notify deliveries passes every filter and the cursor to the monitor', async () => {
+  const calls = []
+  const get = panelWith({
+    listDeliveries(filter) {
+      calls.push(filter)
+      return { items: [{ id: 1 }], next_cursor: 'c2', has_more: true }
+    },
+  })
+  const res = await get('/api/panel/notify/deliveries?decision=sent&category=slot&channel=telegram&limit=20&cursor=c1')
+  assert.equal(res.status, 200)
+  assert.deepEqual(res.body.data, { items: [{ id: 1 }], next_cursor: 'c2', has_more: true })
+  assert.deepEqual(calls, [{ decision: 'sent', category: 'slot', channel: 'telegram', limit: 20, cursor: 'c1' }])
+  await get('/api/panel/notify/deliveries')
+  assert.deepEqual(calls[1], { decision: '', category: '', channel: '', limit: 50, cursor: '' })
+})
+
+test('quiet-hour suppressed incident fires once after DND ends, snapshot works without slot_identities + upstream_type, and deliveries cursor preserves same-tick rows', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const { createNoiseEngine } = await import('../../src/lib/admin/notify/noise-engine.mjs')
+  const { collectOperationalSnapshot, queryPeriodStats, queryTodayRevokedByPlatform } = await import(
+    '../../src/lib/admin/notify/snapshot.mjs'
+  )
+  const { NotifyAuditRepo } = await import('../../src/lib/db/repos/notify-audit-repo.mjs')
+
+  // 1. Quiet hours: steady-state P1 suppressed during 00:00-08:00 CST must still fire at 08:05 CST, then dedup
+  const engine = createNoiseEngine()
+  const quietCfg = {
+    timezone: 'Asia/Shanghai',
+    cooldown_sec: 1800,
+    anti_noise: {
+      debounce_sec: 60,
+      aggregate_window_sec: 0,
+      escalation_multiplier: 1.5,
+      quiet_hours: { enabled: true, start: '00:00', end: '08:00', allow_p0: true },
+    },
+  }
+  const diskSig = {
+    fingerprint: 'host_disk:local',
+    event_type: 'server_resource_high',
+    severity: 'p1',
+    platform: 'system',
+    title: '主机磁盘高水位 · local',
+    value: 88,
+    debounce_sec: 60,
+    cooldown_sec: 3600,
+  }
+  const tQuiet0 = Date.parse('2026-12-02T18:00:00Z') // 02:00 CST
+  const qDebounce = engine.evaluate([diskSig], { cfg: quietCfg, now: tQuiet0 })
+  assert.equal(qDebounce.sendBatches.length, 0)
+  assert.equal(qDebounce.decisions[0].decision, 'suppressed_debounce')
+
+  const qSuppressed1 = engine.evaluate([diskSig], { cfg: quietCfg, now: tQuiet0 + 70_000 })
+  assert.equal(qSuppressed1.sendBatches.length, 0)
+  assert.equal(qSuppressed1.decisions[0].decision, 'suppressed_quiet_hours')
+
+  // Still inside quiet hours -> remains suppressed_quiet_hours (not mislabeled suppressed_dedup)
+  const qSuppressed2 = engine.evaluate([diskSig], { cfg: quietCfg, now: tQuiet0 + 130_000 })
+  assert.equal(qSuppressed2.sendBatches.length, 0)
+  assert.equal(qSuppressed2.decisions[0].decision, 'suppressed_quiet_hours')
+
+  // 08:05 CST (00:05Z) -> quiet hours ended, steady-state alert must fire once!
+  const tAfterQuiet = Date.parse('2026-12-03T00:05:00Z')
+  const qWakeFire = engine.evaluate([diskSig], { cfg: quietCfg, now: tAfterQuiet })
+  assert.equal(qWakeFire.sendBatches.length, 1, 'steady-state incident held back by quiet hours must fire after DND')
+  assert.equal(qWakeFire.sendBatches[0].events[0].fingerprint, 'host_disk:local')
+
+  // Subsequent post-quiet tick deduplicates normally
+  const qPostDedup = engine.evaluate([diskSig], { cfg: quietCfg, now: tAfterQuiet + 60_000 })
+  assert.equal(qPostDedup.sendBatches.length, 0)
+  assert.equal(qPostDedup.decisions[0].decision, 'suppressed_dedup')
+
+  // 2. Snapshot without slot_identities / credential_lifecycles + upstream_type attribution
+  const dbNoSlotIdent = new DatabaseSync(':memory:')
+  dbNoSlotIdent.exec(`
+    CREATE TABLE usage_logs (
+      id TEXT PRIMARY KEY, created_at TEXT, vm_id TEXT, model TEXT, upstream_type TEXT,
+      status INTEGER, upstream_status INTEGER, error_code TEXT, total_cost REAL
+    );
+    CREATE TABLE request_attempts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, attempt_no INTEGER,
+      vm_id TEXT, model TEXT, started_at TEXT, upstream_status INTEGER
+    );
+  `)
+  const nowSnap = Date.parse('2026-12-03T04:00:00Z')
+  const sinceIso = '2026-12-02T16:00:00.000Z'
+  // Custom model names routed via API channels attributed via upstream_type
+  dbNoSlotIdent
+    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run('u1', '2026-12-03T03:59:30.000Z', 'channel:oai-1', 'deepseek-r1', 'openai', 200, 200, null, 1.25)
+  dbNoSlotIdent
+    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run('u2', '2026-12-03T03:59:40.000Z', 'channel:gem-1', 'custom-flash', 'gemini', 200, 200, null, 0.75)
+  dbNoSlotIdent
+    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run('u3', '2026-12-03T03:59:50.000Z', 'vm-01', 'claude-sonnet-4-6', 'anthropic', 400, 400, null, 0.5)
+  dbNoSlotIdent
+    .prepare(
+      `INSERT INTO request_attempts (request_id, attempt_no, vm_id, model, started_at, upstream_status) VALUES ('r1', 1, 'vm-01', 'claude-sonnet-4-6', '2026-12-03T03:59:50.000Z', 400)`,
+    )
+    .run()
+  dbNoSlotIdent
+    .prepare(
+      `INSERT INTO request_attempts (request_id, attempt_no, vm_id, model, started_at, upstream_status) VALUES ('r2', 2, 'vm-02', 'claude-sonnet-4-6', '2026-12-03T03:59:51.000Z', 400)`,
+    )
+    .run()
+
+  assert.equal(queryTodayRevokedByPlatform({ db: dbNoSlotIdent, dayStartIso: sinceIso }), null)
+  const syncStats = queryPeriodStats({ db: dbNoSlotIdent, sinceIso, label: '今日' })
+  assert.equal(syncStats.requests_total, 3)
+  assert.deepEqual(syncStats.requests_by_platform, { anthropic: 1, openai: 1, google: 1 })
+  assert.deepEqual(syncStats.cost_by_platform, { anthropic: 0.5, openai: 1.25, google: 0.75 })
+  assert.equal(syncStats.anthropic_400.risk_audit, 1)
+  assert.equal(syncStats.anthropic_400.upstream_total, 2)
+
+  const asyncSnap = await collectOperationalSnapshot({
+    db: dbNoSlotIdent,
+    now: nowSnap,
+    includeLongPeriods: true,
+    cfg: { timezone: 'Asia/Shanghai', thresholds: { anthropic_400_window_min: 5 } },
+  })
+  assert.equal(asyncSnap.periods.daily.requests_total, 3)
+  assert.equal(asyncSnap.periods.weekly.requests_total, 3)
+  assert.equal(asyncSnap.periods.monthly.requests_total, 3)
+  assert.deepEqual(asyncSnap.rpm.by_platform, { anthropic: 1, openai: 1, google: 1 })
+  assert.equal(asyncSnap.anthropic_400_recent.upstream_total, 2)
+  dbNoSlotIdent.close()
+
+  // 3. NotifyAuditRepo.listDeliveries composite cursor preserves all rows sharing identical created_at
+  const auditDb = new DatabaseSync(':memory:')
+  const migSql = fs.readFileSync(path.resolve('src/lib/db/migrations/080_notify_audit.sql'), 'utf8')
+  auditDb.exec(migSql)
+  const repo = new NotifyAuditRepo(auditDb)
+  const sameTs = '2026-12-03T10:00:00.000Z'
+  for (const id of ['deliv-1', 'deliv-2', 'deliv-3', 'deliv-4', 'deliv-5']) {
+    repo.recordDelivery({
+      id,
+      created_at: sameTs,
+      category: 'incident',
+      event_type: 'platform_pool_low',
+      severity: 'p1',
+      platform: 'anthropic',
+      fingerprint: `fp:${id}`,
+      decision: 'suppressed_debounce',
+      channel: 'all',
+    })
+  }
+  const collectedIds = []
+  let cursor = ''
+  while (true) {
+    const page = repo.listDeliveries({ limit: 2, cursor })
+    collectedIds.push(...page.items.map((x) => x.id))
+    if (!page.has_more) break
+    cursor = page.next_cursor
+  }
+  assert.deepEqual(collectedIds, ['deliv-5', 'deliv-4', 'deliv-3', 'deliv-2', 'deliv-1'])
+  auditDb.close()
+})
+
+test('period stats read the real migrated usage_logs schema (created_at, not ts)', async () => {
+  // Earlier cases build usage_logs by hand; this one runs every migration so a
+  // column rename in the real schema cannot hide behind a hand-made table.
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { queryPeriodStats, queryPeriodStatsAsync } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-real-schema-'))
+  const db = createDatabase({ dataDir: tmp })
+  try {
+    const at = (minutesAgo) => new Date(Date.parse('2026-12-03T04:00:00Z') - minutesAgo * 60_000).toISOString()
+    const insert = db.prepare(
+      'INSERT INTO usage_logs (id, request_id, model, vm_id, status, created_at, total_cost, upstream_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+    insert.run('r1', 'q1', 'claude-opus-5-5', 'vm-01', 200, at(5), 1, null)
+    insert.run('r2', 'q2', 'gemini-4-neon', 'gemini:acc1', 200, at(10), 2, null)
+    insert.run('r3', 'q3', 'custom-model-x', '', 502, at(20), 0, 'openai')
+    insert.run('r4', 'q4', 'claude-opus-5-5', 'vm-02', 200, at(180), 3, null) // before the window
+    const sinceIso = at(60)
+    for (const stats of [queryPeriodStats({ db, sinceIso }), await queryPeriodStatsAsync({ db, sinceIso })]) {
+      assert.equal(stats.requests_total, 3)
+      assert.deepEqual(stats.requests_by_platform, { anthropic: 1, openai: 1, google: 1 })
+      assert.equal(stats.cost_total, 3)
+    }
+  } finally {
+    db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })

@@ -27,12 +27,13 @@ import {
 } from '../../src/lib/cluster/remote-slot.mjs'
 import {
   ensureRemoteOfficialCredentialLink,
-  pullSlotCredentials,
   pushCragSlot,
+  pushSlotBinaries,
   pushSlotCredentials,
   pushSlotFiles,
   reconcileSlotCredentials,
   remoteSlotPath,
+  stageFreshClaudeKernels,
 } from '../../src/lib/cluster/remote-slot-files.mjs'
 import { cragSlotPayload, slotImageAction, slotImageSpec } from '../../src/lib/cluster/slot-image.mjs'
 import { tarStream } from '../../src/lib/cluster/tar.mjs'
@@ -40,6 +41,7 @@ import { SocketRelay } from '../../src/lib/cluster/socket-relay.mjs'
 import { connectSsh } from '../../src/lib/cluster/ssh-link.mjs'
 import { iptablesPlan } from '../../src/lib/vm/egress.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
 import { atomicWriteJson } from '../../src/lib/vm/vm-file.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
@@ -62,6 +64,11 @@ function fakeNode(files = new Map()) {
   const links = new Map()
   const handles = new Map()
   const published = []
+  const symlinksCreated = []
+  sftp.lstat = (p, cb) => {
+    if (!files.has(p) && !links.has(p)) return setImmediate(() => cb(Object.assign(new Error('missing'), { code: 2 })))
+    return ok(cb, { isFile: () => files.has(p), isSymbolicLink: () => links.has(p) })
+  }
   sftp.open = (p, flags, attrs, cb) => {
     if (flags !== 'wx') return fail(cb, `unexpected flags ${flags}`)
     if (files.has(p) || links.has(p)) return fail(cb, 'EEXIST')
@@ -92,13 +99,21 @@ function fakeNode(files = new Map()) {
   }
   sftp.ext_openssh_rename = (from, to, cb) => {
     published.push(to)
+    if (links.has(from)) {
+      links.set(to, links.get(from))
+      links.delete(from)
+      files.delete(to)
+      return ok(cb)
+    }
     links.delete(to)
     files.set(to, files.get(from))
     modes.set(to, modes.get(from))
     files.delete(from)
     ok(cb)
   }
+  sftp.readlink = (p, cb) => (links.has(p) ? ok(cb, links.get(p)) : fail(cb, 'not a symbolic link'))
   sftp.symlink = (target, link, cb) => {
+    symlinksCreated.push(link)
     links.set(link, target)
     ok(cb)
   }
@@ -140,6 +155,7 @@ function fakeNode(files = new Map()) {
     modes,
     links,
     published,
+    symlinksCreated,
     session: { nodeId: 'node-t', client, host },
     remoteCred: `${host.root}/vms/vm-07/claude/credentials.json`,
   }
@@ -158,6 +174,114 @@ function localSlot(cred) {
 }
 
 const vm = { id: 'vm-07', node_id: 'node-t' }
+
+test('fresh node staging requires both kernels without publishing guest selection or credentials', async (t) => {
+  if (process.arch !== 'x64') return t.skip('requires an amd64 CRAG fixture')
+  const node = fakeNode()
+  const root = tmpDir('kin-slot-fresh-kernels-')
+  const wrap = path.join(root, 'share/wrap-cli')
+  const saved = ['KIN_WRAP_CLI_ROOT', 'KIN_KERNEL_BIN', 'KIN_CRAG_V2_ROOT'].map((key) => [key, process.env[key]])
+  for (const [key] of saved) delete process.env[key]
+  bindPlacement({
+    projectRoot: root,
+    manager: { client: () => node.session.client, remoteHost: async () => node.session.host },
+  })
+  t.after(() => {
+    unbindPlacement()
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const target = { ...vm, runtime: { type: 'kvm' }, dataplane: 'crag' }
+  const remote = `${node.session.host.root}/vms/${vm.id}`
+  const selector = `${remote}/cli-home/.kin/kin-kernel`
+  node.files.set(selector, Buffer.from('existing-selector'))
+  node.files.set(node.remoteCred, Buffer.from('rotated-credential'))
+
+  await assert.rejects(stageFreshClaudeKernels(target, root), { code: 'kernel_package_missing' })
+  fs.mkdirSync(wrap, { recursive: true })
+  for (const name of ['cli-node', 'kin-kernel.bin']) fs.writeFileSync(path.join(wrap, name), name)
+  await assert.rejects(stageFreshClaudeKernels(target, root), { code: 'slot_payload_missing' })
+  seedEncryptedPackage(root)
+
+  const staged = await stageFreshClaudeKernels(target, root)
+  assert.equal(staged.ok, true)
+  assert.equal(node.files.get(`${remote}/slot-bin/cli-node`)?.toString(), 'cli-node')
+  assert.equal(node.files.get(`${remote}/slot-bin/kin-kernel.bin`)?.toString(), 'kin-kernel.bin')
+  assert.match(node.files.get(`${remote}/slot-bin/kin-kernel`)?.toString(), /kin-kernel\.bin/)
+  for (const file of cragSlotPayload(root).files) {
+    const dest = `${remote}/slot-bin/${file.name.slice('opt/kin/'.length)}`
+    assert.deepEqual(node.files.get(dest), file.body || fs.readFileSync(file.src))
+  }
+  assert.equal(node.files.get(selector)?.toString(), 'existing-selector')
+  assert.equal(node.files.get(node.remoteCred)?.toString(), 'rotated-credential')
+  assert.equal(node.files.has(`${remote}/run/kernel.json`), false)
+  assert.equal(node.published.includes(selector), false)
+})
+
+test('KVM binary publication requires a complete CRAG preinstall even while cli-node is selected', async (t) => {
+  const node = fakeNode()
+  const root = tmpDir('kin-kvm-preinstall-')
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const target = { ...vm, runtime: { type: 'kvm' }, dataplane: 'wrap' }
+  const remote = `${node.session.host.root}/vms/${vm.id}`
+  const selector = `${remote}/cli-home/.kin/kin-kernel`
+  node.files.set(selector, Buffer.from('existing-selector'))
+  node.files.set(node.remoteCred, Buffer.from('rotated-credential'))
+  await assert.rejects(pushSlotBinaries(target, root, node.session), { code: 'slot_payload_missing' })
+  seedEncryptedPackage(root)
+  const result = await pushSlotBinaries(target, root, node.session)
+  assert.equal(result.crag.ok, true)
+  for (const file of cragSlotPayload(root).files) {
+    const dest = `${remote}/slot-bin/${file.name.slice('opt/kin/'.length)}`
+    assert.deepEqual(node.files.get(dest), file.body || fs.readFileSync(file.src))
+  }
+  assert.equal(node.files.get(selector).toString(), 'existing-selector')
+  assert.equal(node.files.get(node.remoteCred).toString(), 'rotated-credential')
+})
+
+test('service binary publication rewrites only binaries whose node copy differs', async (t) => {
+  const node = fakeNode()
+  const root = tmpDir('kin-slot-bin-skip-')
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const worker = path.join(root, 'kin-worker')
+  const egress = path.join(root, 'kin-egress')
+  fs.writeFileSync(worker, 'worker-v1')
+  fs.writeFileSync(egress, 'egress-v1')
+  const saved = { worker: process.env.KIN_CLUSTER_WORKER_BIN, egress: process.env.KIN_CLUSTER_EGRESS_BIN }
+  process.env.KIN_CLUSTER_WORKER_BIN = worker
+  process.env.KIN_CLUSTER_EGRESS_BIN = egress
+  t.after(() => {
+    for (const [key, value] of [
+      ['KIN_CLUSTER_WORKER_BIN', saved.worker],
+      ['KIN_CLUSTER_EGRESS_BIN', saved.egress],
+    ]) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  const remote = `${node.session.host.root}/vms/${vm.id}/slot-bin`
+  const writes = () => node.published.filter((p) => p === `${remote}/kin-worker` || p === `${remote}/kin-egress`)
+
+  const first = await pushSlotBinaries(vm, root, node.session)
+  assert.deepEqual(writes().sort(), [`${remote}/kin-egress`, `${remote}/kin-worker`])
+  assert.equal(node.files.get(`${remote}/kin-worker`).toString(), 'worker-v1')
+  assert.equal(node.modes.get(`${remote}/kin-worker`), 0o755)
+
+  // Slot starts (OAuth, recovery) repeat this on slow node links; unchanged binaries must not be resent.
+  const again = await pushSlotBinaries(vm, root, node.session)
+  assert.equal(writes().length, 2)
+  assert.equal(again.digest, first.digest)
+  assert.deepEqual(again.pushed, first.pushed)
+
+  fs.writeFileSync(egress, 'egress-v2')
+  const changed = await pushSlotBinaries(vm, root, node.session)
+  assert.deepEqual(writes().slice(2), [`${remote}/kin-egress`])
+  assert.equal(node.files.get(`${remote}/kin-egress`).toString(), 'egress-v2')
+  assert.notEqual(changed.digest, first.digest)
+})
 
 test('KVM run publication selects the live guest kernel and preserves node credentials', async (t) => {
   const node = fakeNode()
@@ -265,122 +389,186 @@ test('cluster CRAG KVM refresh reaches the managed lifecycle for running and sto
   )
 })
 
-test('login prepare reconcile keeps a live remote credential when local is stale', async () => {
+test('reconcile enforces Panel SSOT by one-way pushing authoritative panel credentials read-only and linking .credentials.json', async () => {
   const node = fakeNode()
-  node.files.set(node.remoteCred, Buffer.from('{"rt":"rotated-live"}'))
-  const slotDir = localSlot('{"rt":"stale-local"}')
+  node.files.set(node.remoteCred, Buffer.from('{"rt":"stale-remote"}'))
+  const slotDir = localSlot('{"rt":"panel-authoritative"}')
+  const official = `${node.session.host.root}/vms/vm-07/claude/.credentials.json`
+  node.files.set(official, Buffer.from('{"claudeAiOauth":{"accessToken":"","refreshToken":""}}'))
   const r = await reconcileSlotCredentials(vm, slotDir, node.session)
-  assert.equal(r.pulled, true)
-  assert.equal(node.files.get(node.remoteCred).toString(), '{"rt":"rotated-live"}')
+  assert.equal(r.pushed, true)
+  assert.equal(node.files.get(node.remoteCred).toString(), '{"rt":"panel-authoritative"}')
+  assert.equal(node.modes.get(node.remoteCred), 0o400)
   const local = path.join(slotDir, 'cli-home', '.claude', 'credentials.json')
-  assert.equal(fs.readFileSync(local, 'utf8'), '{"rt":"rotated-live"}')
-  const link = await ensureRemoteOfficialCredentialLink(vm, slotDir, node.session)
-  assert.equal(link.linked, true)
-  assert.equal(node.links.get(`${node.session.host.root}/vms/vm-07/claude/.credentials.json`), 'credentials.json')
+  assert.equal(fs.readFileSync(local, 'utf8'), '{"rt":"panel-authoritative"}')
+  assert.equal(node.links.get(official), 'credentials.json')
+  assert.equal(node.files.has(official), false)
+  assert.equal((await ensureRemoteOfficialCredentialLink(vm, slotDir, node.session)).linked, true)
+  assert.equal(node.symlinksCreated.length, 1)
+  assert.deepEqual(node.published, [node.remoteCred, official])
 })
 
-test('start reconcile never overwrites a remote credential the slot already rotated', async () => {
+test('periodic link repair only inspects metadata and refuses a missing or symlinked authority', async () => {
   const node = fakeNode()
-  node.files.set(node.remoteCred, Buffer.from('{"rt":"rotated"}'))
-  const slotDir = localSlot('{"rt":"stale"}')
-  const r = await reconcileSlotCredentials(vm, slotDir, node.session)
-  assert.equal(r.pulled, true)
-  assert.equal(node.files.get(node.remoteCred).toString(), '{"rt":"rotated"}', 'remote copy must stay authoritative')
-  const local = path.join(slotDir, 'cli-home', '.claude', 'credentials.json')
-  assert.equal(fs.readFileSync(local, 'utf8'), '{"rt":"rotated"}')
-  assert.equal(fs.statSync(local).mode & 0o777, 0o444, 'local seal survives the pull')
+  node.session.client.exec = () => assert.fail('maintenance must not pull credential bytes')
+  const check = () => ensureRemoteOfficialCredentialLink(vm, null, node.session)
+  assert.deepEqual(await check(), { linked: false, reason: 'remote_missing' })
+  node.links.set(node.remoteCred, '../other-slot/credentials.json')
+  assert.deepEqual(await check(), { linked: false, reason: 'remote_not_regular' })
+  assert.deepEqual(node.symlinksCreated, [])
+  node.links.delete(node.remoteCred)
+  node.files.set(node.remoteCred, Buffer.from('current'))
+  const official = path.posix.join(path.posix.dirname(node.remoteCred), '.credentials.json')
+  node.links.set(official, '/obsolete/credentials.json')
+  const results = await Promise.all([check(), check()])
+  assert.ok(results.every((result) => result.linked))
+  assert.deepEqual([...node.links], [[official, 'credentials.json']])
+  assert.equal(node.files.get(node.remoteCred).toString(), 'current')
 })
 
-test('start reconcile seeds an empty node dir from the local credential', async () => {
+test('failed atomic link publication leaves the old name intact and can retry', async () => {
+  const node = fakeNode()
+  const official = path.posix.join(path.posix.dirname(node.remoteCred), '.credentials.json')
+  node.files.set(official, Buffer.from('old'))
+  node.files.set(node.remoteCred, Buffer.from('current'))
+  const sftp = await new Promise((resolve) => node.session.client.sftp((_, value) => resolve(value)))
+  const rename = sftp.ext_openssh_rename
+  sftp.ext_openssh_rename = (_from, _to, cb) => cb(new Error('rename failed'))
+  const check = () => ensureRemoteOfficialCredentialLink(vm, null, node.session)
+  await assert.rejects(check(), { code: 'sftp_failed' })
+  assert.equal(node.files.get(official).toString(), 'old')
+  assert.deepEqual([...node.links], [])
+  sftp.ext_openssh_rename = rename
+  assert.equal((await check()).linked, true)
+  assert.equal(node.links.get(official), 'credentials.json')
+})
+
+test('start reconcile always overwrites remote drift with the panel credential at 0400 and preserves local seal', async () => {
+  const node = fakeNode()
+  node.files.set(node.remoteCred, Buffer.from('{"rt":"remote-drift"}'))
+  const slotDir = localSlot('{"rt":"panel-ssot"}')
+  const r = await reconcileSlotCredentials(vm, slotDir, node.session)
+  assert.equal(r.pushed, true)
+  assert.equal(node.files.get(node.remoteCred).toString(), '{"rt":"panel-ssot"}', 'panel copy must stay authoritative')
+  assert.equal(node.modes.get(node.remoteCred), 0o400)
+  const local = path.join(slotDir, 'cli-home', '.claude', 'credentials.json')
+  assert.equal(fs.readFileSync(local, 'utf8'), '{"rt":"panel-ssot"}')
+  assert.equal(fs.statSync(local).mode & 0o777, 0o444, 'local seal stays intact')
+})
+
+test('start reconcile seeds an empty node dir from the panel credential at 0400', async () => {
   const node = fakeNode()
   const slotDir = localSlot('{"rt":"first"}')
   const r = await reconcileSlotCredentials(vm, slotDir, node.session)
   assert.equal(r.pushed, true)
   assert.equal(node.files.get(node.remoteCred).toString(), '{"rt":"first"}')
+  assert.equal(node.modes.get(node.remoteCred), 0o400)
   assert.equal(node.links.get(`${node.session.host.root}/vms/vm-07/claude/.credentials.json`), 'credentials.json')
 })
 
-test('explicit import replaces the node credential at 0600; identical pull is a no-op', async () => {
+test('explicit push strips email and writes the node credential read-only at 0400', async () => {
   const node = fakeNode()
   node.files.set(node.remoteCred, Buffer.from('{"rt":"old-account"}'))
-  const slotDir = localSlot('{"rt":"imported"}')
+  const slotDir = localSlot(
+    JSON.stringify({
+      claudeAiOauth: {
+        accessToken: 'imported-at',
+        refreshToken: 'imported-rt',
+        email: 'panel-only@example.test',
+      },
+    }),
+  )
   fs.chmodSync(path.join(slotDir, 'cli-home', '.claude', 'credentials.json'), 0o777)
-  await pushSlotCredentials(vm, slotDir, node.session)
-  assert.equal(node.files.get(node.remoteCred).toString(), '{"rt":"imported"}')
-  assert.equal(node.modes.get(node.remoteCred), 0o600, 'a 0777 local checkout must not leak its mode to the node')
-  assert.deepEqual(await pullSlotCredentials(vm, slotDir, node.session), { pulled: false, reason: 'same' })
+  const pushed = await pushSlotCredentials(vm, slotDir, node.session)
+  assert.deepEqual(pushed, { pushed: true })
+  const remoteText = node.files.get(node.remoteCred).toString()
+  assert.doesNotMatch(remoteText, /panel-only@example\.test|"email"/)
+  assert.equal(JSON.parse(remoteText).claudeAiOauth.refreshToken, 'imported-rt')
+  assert.equal(fs.readFileSync(path.join(slotDir, 'cli-home', '.claude', 'credentials.json'), 'utf8'), remoteText)
+  assert.equal(node.modes.get(node.remoteCred), 0o400, 'a 0777 local checkout must not leak its mode to the node')
 })
 
-for (const identical of [false, true]) {
-  test(`node credential reconciliation restores platform-scoped scheduling with identical=${identical}`, async (t) => {
-    const root = tmpDir('kin-node-credential-metadata-')
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-    const slotDir = path.join(root, 'vms', vm.id)
-    const credentialFile = path.join(slotDir, 'cli-home', '.claude', 'credentials.json')
-    const credential = JSON.stringify({
-      claudeAiOauth: {
-        accessToken: 'node-access',
-        refreshToken: 'node-refresh',
-        expiresAt: Date.now() + 3600_000,
-        accountUuid: 'node-account',
-        email: 'node@example.test',
-        kinGeneration: 7,
-      },
-    })
-    fs.mkdirSync(path.dirname(credentialFile), { recursive: true })
-    if (identical) fs.writeFileSync(credentialFile, credential, { mode: 0o600 })
-    atomicWriteJson(path.join(root, 'vms', `${vm.id}.json`), {
-      ...vm,
-      status: 'paused',
-      schedulable: false,
-      schedule_disabled_reason: 'no_credential',
-      proxy_cli_enabled: true,
-      proxy: { id: 'px-local', kind: 'local' },
-      claude: {},
-    })
-    const node = fakeNode()
-    node.files.set(node.remoteCred, Buffer.from(credential))
-    const target = { ...vm }
-    await reconcileSlotCredentials(target, slotDir, node.session)
-    assert.equal(target.claude.has_access, true)
-
-    const stored = getVm(root, vm.id)
-    assert.equal(stored.claude.has_access, true)
-    assert.equal(stored.claude.has_refresh, true)
-    assert.equal(stored.claude.account_uuid, 'node-account')
-    assert.equal(stored.claude.email, 'node@example.test')
-    assert.equal(stored.schedulable, true)
-    assert.equal(stored.schedule_disabled_reason, null)
-    assert.equal(JSON.stringify(stored).includes('node-access'), false)
-    assert.equal(JSON.stringify(stored).includes('node-refresh'), false)
-    assert.equal(listVms(root)[0].has_token, true)
-    assert.equal(node.files.get(node.remoteCred).toString(), credential)
-
-    const pool = new PoolScheduler({ projectRoot: root })
-    const selected = await pool.selectAndReserve({
-      model: 'claude-sonnet-4-6',
-      keyScope: { group_type: 'anthropic', allowed_vms: [vm.id] },
-      allowWait: false,
-    })
-    assert.equal(selected.ok, true)
-    assert.equal(selected.vmId, vm.id)
-    assert.equal(selected.accountId, 'node-account')
-    selected.release()
-    const denied = await pool.selectAndReserve({
-      model: 'claude-sonnet-4-6',
-      keyScope: { group_type: 'anthropic', allowed_vms: ['vm-other'] },
-      allowWait: false,
-    })
-    assert.equal(denied.ok, false)
+test('node credential reconciliation strips email, projects read-only, and restores platform-scoped scheduling', async (t) => {
+  const root = tmpDir('kin-node-credential-metadata-')
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const slotDir = path.join(root, 'vms', vm.id)
+  const credentialFile = path.join(slotDir, 'cli-home', '.claude', 'credentials.json')
+  const credential = JSON.stringify({
+    claudeAiOauth: {
+      accessToken: 'panel-access',
+      refreshToken: 'panel-refresh',
+      expiresAt: Date.now() + 3600_000,
+      accountUuid: 'panel-account',
+      email: 'legacy@example.test',
+      kinGeneration: 7,
+    },
   })
-}
+  fs.mkdirSync(path.dirname(credentialFile), { recursive: true })
+  fs.writeFileSync(credentialFile, credential, { mode: 0o600 })
+  atomicWriteJson(path.join(root, 'vms', `${vm.id}.json`), {
+    ...vm,
+    status: 'paused',
+    schedulable: false,
+    schedule_disabled_reason: 'no_credential',
+    proxy_cli_enabled: true,
+    proxy: { id: 'px-local', kind: 'local' },
+    claude: { email: 'panel-kept@example.test' },
+  })
+  const node = fakeNode()
+  const target = { ...vm }
+  await reconcileSlotCredentials(target, slotDir, node.session)
+  assert.equal(target.claude.has_access, true)
+
+  const stored = getVm(root, vm.id)
+  assert.equal(stored.claude.has_access, true)
+  assert.equal(stored.claude.has_refresh, true)
+  assert.equal(stored.claude.account_uuid, 'panel-account')
+  assert.equal(stored.claude.email, 'panel-kept@example.test')
+  assert.equal(stored.schedulable, true)
+  assert.equal(stored.schedule_disabled_reason, null)
+  assert.equal(JSON.stringify(stored).includes('panel-access'), false)
+  assert.equal(JSON.stringify(stored).includes('panel-refresh'), false)
+  assert.equal(listVms(root)[0].has_token, true)
+  const remoteStored = node.files.get(node.remoteCred).toString()
+  assert.doesNotMatch(remoteStored, /legacy@example\.test|"email"/)
+  assert.equal(JSON.parse(remoteStored).claudeAiOauth.refreshToken, 'panel-refresh')
+  assert.equal(node.modes.get(node.remoteCred), 0o400)
+  assert.equal(fs.readFileSync(credentialFile, 'utf8'), remoteStored)
+
+  const pool = new PoolScheduler({
+    projectRoot: root,
+    schedulerRuntime: createMockSchedulerRuntime({ projectRoot: root }),
+  })
+  const selected = await pool.selectAndReserve({
+    model: 'claude-sonnet-4-6',
+    keyScope: { group_type: 'anthropic', allowed_vms: [vm.id] },
+    allowWait: false,
+  })
+  assert.equal(selected.ok, true)
+  assert.equal(selected.vmId, vm.id)
+  assert.equal(selected.accountId, 'panel-account')
+  selected.release()
+  const denied = await pool.selectAndReserve({
+    model: 'claude-sonnet-4-6',
+    keyScope: { group_type: 'anthropic', allowed_vms: ['vm-other'] },
+    allowWait: false,
+  })
+  assert.equal(denied.ok, false)
+})
 
 for (const reason of ['disabled', 'oauth_revoked']) {
-  test(`pulling node credentials preserves ${reason} scheduling restrictions`, async (t) => {
+  test(`pushing node credentials preserves ${reason} scheduling restrictions`, async (t) => {
     const root = tmpDir('kin-node-credential-restriction-')
     t.after(() => fs.rmSync(root, { recursive: true, force: true }))
     const slotDir = path.join(root, 'vms', vm.id)
-    fs.mkdirSync(slotDir, { recursive: true })
+    const credentialFile = path.join(slotDir, 'cli-home', '.claude', 'credentials.json')
+    fs.mkdirSync(path.dirname(credentialFile), { recursive: true })
+    fs.writeFileSync(
+      credentialFile,
+      JSON.stringify({
+        claudeAiOauth: { accessToken: 'existing-access', refreshToken: 'existing-refresh' },
+      }),
+    )
     atomicWriteJson(path.join(root, 'vms', `${vm.id}.json`), {
       ...vm,
       schedulable: false,
@@ -389,15 +577,7 @@ for (const reason of ['disabled', 'oauth_revoked']) {
       claude: { refresh_error: reason === 'oauth_revoked' ? reason : null },
     })
     const node = fakeNode()
-    node.files.set(
-      node.remoteCred,
-      Buffer.from(
-        JSON.stringify({
-          claudeAiOauth: { accessToken: 'existing-access', refreshToken: 'existing-refresh' },
-        }),
-      ),
-    )
-    await pullSlotCredentials({ ...vm }, slotDir, node.session)
+    await pushSlotCredentials({ ...vm }, slotDir, node.session)
     const stored = getVm(root, vm.id)
     assert.equal(stored.claude.has_access, true)
     assert.equal(stored.schedulable, false)
@@ -405,7 +585,7 @@ for (const reason of ['disabled', 'oauth_revoked']) {
   })
 }
 
-test('identical node credentials do not clear an existing authentication cooldown', async (t) => {
+test('pushing unchanged node credentials does not clear an existing authentication cooldown', async (t) => {
   const root = tmpDir('kin-node-credential-cooldown-')
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const slotDir = path.join(root, 'vms', vm.id)
@@ -425,25 +605,24 @@ test('identical node credentials do not clear an existing authentication cooldow
   atomicWriteJson(path.join(root, 'vms', `${vm.id}.json`), record)
   const node = fakeNode()
   node.files.set(node.remoteCred, Buffer.from(credential))
-  await pullSlotCredentials({ ...vm }, slotDir, node.session)
+  await pushSlotCredentials({ ...vm }, slotDir, node.session)
   assert.deepEqual(getVm(root, vm.id), record)
 })
 
-test('a guest-planted symlink at the credential path is refused, not followed', async () => {
+test('a guest-planted symlink at the remote credential path is atomically replaced without following it', async () => {
   const node = fakeNode()
   const sibling = `${node.session.host.root}/vms/vm-08/claude/credentials.json`
   node.files.set(sibling, Buffer.from('{"rt":"sibling-secret"}'))
   node.links.set(node.remoteCred, sibling)
   const slotDir = localSlot('{"rt":"mine"}')
-  await assert.rejects(pullSlotCredentials(vm, slotDir, node.session), { code: 'remote_read_refused' })
+  const r = await reconcileSlotCredentials(vm, slotDir, node.session)
+  assert.equal(r.pushed, true)
   const local = path.join(slotDir, 'cli-home', '.claude', 'credentials.json')
-  assert.equal(fs.readFileSync(local, 'utf8'), '{"rt":"mine"}', 'sibling credential must not reach the control plane')
-
-  // An import replaces the link itself; the sibling file keeps its bytes.
-  await pushSlotCredentials(vm, slotDir, node.session)
+  assert.equal(fs.readFileSync(local, 'utf8'), '{"rt":"mine"}', 'sibling credential must never reach the control plane')
   assert.equal(node.files.get(sibling).toString(), '{"rt":"sibling-secret"}')
   assert.equal(node.links.has(node.remoteCred), false)
   assert.equal(node.files.get(node.remoteCred).toString(), '{"rt":"mine"}')
+  assert.equal(node.modes.get(node.remoteCred), 0o400)
 })
 
 test('node paths keep ~/.claude in the host-owned mount, everything else in place', () => {
@@ -586,11 +765,10 @@ test('slot image tag follows payload bytes only; a VERSION bump keeps the image'
   const cragDir = path.join(root, 'share/crag')
   fs.renameSync(cragDir, path.join(root, 'crag-hidden'))
   assert.throws(() => cragSlotPayload(root), { code: 'slot_payload_missing' })
-  for (const runtime of ['docker', 'kvm']) {
-    const withoutCrag = slotImageSpec(root, 'ubuntu-24.04', { runtime })
-    assert.ok(withoutCrag.files.some((file) => file.name === 'opt/kin/cli-node'))
-    assert.ok(withoutCrag.files.every((file) => !file.name.startsWith('opt/kin/crag')))
-  }
+  const withoutCrag = slotImageSpec(root, 'ubuntu-24.04', { runtime: 'docker' })
+  assert.ok(withoutCrag.files.some((file) => file.name === 'opt/kin/cli-node'))
+  assert.ok(withoutCrag.files.every((file) => !file.name.startsWith('opt/kin/crag')))
+  assert.throws(() => slotImageSpec(root, 'ubuntu-24.04', { runtime: 'kvm' }), { code: 'slot_payload_missing' })
   fs.renameSync(path.join(root, 'crag-hidden'), cragDir)
   const payloadFile = path.join(cragDir, 'kernels/v2/amd64/crag-v2.payload.enc')
   fs.appendFileSync(payloadFile, 'tampered')

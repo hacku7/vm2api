@@ -3,11 +3,10 @@
  *
  * The control plane keeps writing vms/<id>/ locally (every existing writer is
  * unchanged); this module copies the files the container reads to the node's
- * <root>/vms/<id>/ over SFTP. One exception, credentials.json: after a slot is
- * running the *remote* copy is authoritative, because `kin-worker oauth
- * refresh` rotates the refresh token inside the container. Pushing a local copy
- * over a rotated one would revoke the account, so credentials are only pushed
- * on an explicit import and otherwise pulled.
+ * <root>/vms/<id>/ over SFTP. Credentials follow Panel SSOT: the control plane
+ * is the sole authority and sole OAuth refresher; the node only receives a
+ * one-way read-only (0400) projection on import, refresh, and start/reload,
+ * and credentials are never pulled back from a node.
  *
  * Guest isolation: the host only touches files directly inside a bind-mount
  * root (`run/`, `claude/`) or host-only paths. The guest can plant entries
@@ -21,13 +20,17 @@ import fs from 'node:fs'
 import crypto from 'node:crypto'
 import path from 'node:path'
 import { nodeSession, remoteSlotDir, remoteSlotOwner, vmNodeId } from './placement.mjs'
-import { hasCredentialPresence, mirrorWorkerCredentialsToVm } from '../oauth/oauth-credentials.mjs'
+import {
+  hasCredentialPresence,
+  mirrorWorkerCredentialsToVm,
+  stripSlotCredentialEmailBytes,
+  stripWorkerCredentialEmail,
+} from '../oauth/oauth-credentials.mjs'
 import { EGRESS_BIN } from '../vm/egress.mjs'
 import { readJsonCached } from '../vm/vm-file.mjs'
 import {
   openSftp,
   privateDirectoriesScript,
-  readRemoteFileNoFollow,
   remoteFileSha256,
   remoteSymlink,
   runRemote,
@@ -48,6 +51,7 @@ const SEED_SETTINGS_FILES = Object.freeze([
   'cli-home/.claude/settings.json',
   'cli-home/.claude/claude.setting',
   'cli-home/.claude/kin-seed.json',
+  'cli-home/.claude/.claude.json',
 ])
 export const SLOT_FILE_SETS = Object.freeze({
   run: ['run/kernel.json', 'run/worker.json', 'run/internal.token'],
@@ -71,6 +75,7 @@ export function remoteSlotPath(rel) {
 
 const prepared = new WeakMap()
 const REMOTE_FILE_MODE = 0o600
+const REMOTE_CREDENTIAL_MODE = 0o400
 
 async function prepareRemoteDir(session, vm) {
   let done = prepared.get(session.client)
@@ -137,6 +142,53 @@ export async function pushSlotFiles(vm, slotDir, sets = ['run', 'seed'], session
   return { pushed }
 }
 
+/**
+ * Publish the egress helper into the node-level mount a shared helper runs from.
+ *
+ * A per-VM helper takes its binary from that VM's own slot-bin, which is also
+ * where the push path puts it. A shared helper belongs to the node rather than
+ * to any VM — it outlives every single one of them — so its container binds
+ * `<root>/egress/slot-bin`, and nothing was putting a binary there.
+ *
+ * Only kin-egress goes here. The rest of slot-bin is the guest's runtime
+ * (worker, CRAG tree, live wrap), which a helper never executes.
+ *
+ * Owned by the SSH user, because that is who the helper container runs as
+ * (`${host.uid}:${host.gid}` in remoteEgressContainer). With CAP_DAC_OVERRIDE
+ * dropped, container root cannot traverse a directory owned by someone else —
+ * the failure looks like `permission denied` on the config, not on the binary.
+ */
+export async function pushSharedEgressBinary(session, projectRoot) {
+  const host = session.host
+  const dir = `${host.root}/egress/slot-bin`
+  const local = clusterBin(
+    'KIN_CLUSTER_EGRESS_BIN',
+    clusterBin('KIN_EGRESS_BIN', fs.existsSync(EGRESS_BIN) ? EGRESS_BIN : path.join(projectRoot, 'bin', 'kin-egress')),
+  )
+  let data
+  try {
+    data = fs.readFileSync(local)
+  } catch {
+    return { ok: false, error: `kin-egress binary not found: ${local}`, code: 'egress_binary_missing' }
+  }
+  const owner = { uid: host.uid, gid: host.gid }
+  const chown = host.uid === 0 ? '' : ` && chown ${owner.uid}:${owner.gid} ${shellQuote(dir)}`
+  await runRemote(session.client, `umask 022 && mkdir -p ${shellQuote(dir)} && chmod 755 ${shellQuote(dir)}${chown}`, {
+    timeoutMs: 20_000,
+  })
+  const target = `${dir}/kin-egress`
+  const sha = crypto.createHash('sha256').update(data).digest('hex')
+  // Every shared helper start lands here; resending an unchanged binary over a
+  // slow node link is what pushed panel requests past the proxy timeout when
+  // the per-slot push did it unconditionally.
+  const reused = (await remoteFileSha256(session.client, target)) === sha
+  if (!reused) {
+    const sftp = await openSftp(session.client)
+    await writeRemoteFile(sftp, target, data, { mode: 0o755, owner })
+  }
+  return { ok: true, dir, path: target, sha256: sha, reused }
+}
+
 /** Publish Go service payloads into the persistent per-slot mount. */
 export async function pushSlotBinaries(vm, projectRoot, session = null) {
   const s = session || (await nodeSession(vmNodeId(vm)))
@@ -161,12 +213,18 @@ export async function pushSlotBinaries(vm, projectRoot, session = null) {
     } catch {
       continue
     }
-    await writeRemoteFile(sftp, `${remote}/${name}`, data, { mode: 0o755, owner })
+    // Every slot start (OAuth, recovery, watchdog) lands here; resending unchanged
+    // binaries over a slow node link pushed panel requests past the proxy timeout.
+    const target = `${remote}/${name}`
+    const sha = crypto.createHash('sha256').update(data).digest('hex')
+    if ((await remoteFileSha256(s.client, target)) !== sha) {
+      await writeRemoteFile(sftp, target, data, { mode: 0o755, owner })
+    }
     digest.update(name).update(data)
     pushed.push(name)
   }
   await pushLiveWrap(vm, projectRoot, s, { required: false })
-  const crag = await pushCragSlot(vm, projectRoot, s, { required: false })
+  const crag = await pushCragSlot(vm, projectRoot, s, { required: isKvmRuntime(vm) && !isCodexVm(vm) })
   return { pushed, digest: digest.digest('hex'), crag }
 }
 
@@ -310,6 +368,16 @@ export async function pushCragSlot(vm, projectRoot, session = null, { required =
   return { ok: true, pushed: published.written.length > 0, digest: payload.digest, ...published }
 }
 
+/** Stage both Claude kernels on a fresh node slot without changing its guest selector. */
+export async function stageFreshClaudeKernels(vm, projectRoot) {
+  const session = await nodeSession(vmNodeId(vm))
+  await prepareRemoteDir(session, vm)
+  const wrap = await pushLiveWrap(vm, projectRoot, session, { required: true })
+  if (!wrap.ok) throw Object.assign(new Error(wrap.error || wrap.code), { code: wrap.code })
+  const crag = await pushCragSlot(vm, projectRoot, session, { required: true })
+  return { ok: true, wrap, crag }
+}
+
 /** Stop-accept install: both kernels land in slot-bin. The live entry is renamed over, never unlinked. */
 export async function pushKernelSelection(vm, projectRoot, kernel) {
   if (!vmNodeId(vm)) return { ok: false, code: 'not_cluster_slot', error: '不是集群槽' }
@@ -318,10 +386,11 @@ export async function pushKernelSelection(vm, projectRoot, kernel) {
   const wrap = await pushLiveWrap(vm, projectRoot, session, { required: kernel !== 'crag' })
   if (!wrap.ok) return wrap
   let crag = { ok: true, pushed: false }
+  const requireCrag = kernel === 'crag' || isKvmRuntime(vm)
   try {
-    crag = await pushCragSlot(vm, projectRoot, session, { required: kernel === 'crag' })
+    crag = await pushCragSlot(vm, projectRoot, session, { required: requireCrag })
   } catch (error) {
-    if (kernel === 'crag') {
+    if (requireCrag) {
       return {
         ok: false,
         code: error?.code || 'kernel_materialize_failed',
@@ -335,63 +404,53 @@ export async function pushKernelSelection(vm, projectRoot, kernel) {
   return { ok: true, wrap, crag }
 }
 
-/** Explicit import only: replace the remote credential with the local one. */
+/** One-way Panel SSOT projection: push the panel's authoritative credential as read-only (0400). */
 export async function pushSlotCredentials(vm, slotDir, session = null) {
   const s = session || (await nodeSession(vmNodeId(vm)))
   await prepareRemoteDir(s, vm)
   const local = path.join(slotDir, CREDENTIALS)
-  if (!fs.existsSync(local)) return { pushed: false }
+  if (!fs.existsSync(local)) return { pushed: false, reason: 'local_missing' }
+  const sanitized = stripSlotCredentialEmailBytes(fs.readFileSync(local))
+  if (sanitized.changed) stripWorkerCredentialEmail(path.join(slotDir, 'cli-home'))
   const sftp = await openSftp(s.client)
   const remote = remoteSlotDir(s.host, vm.id)
-  await writeRemoteFile(sftp, `${remote}/${remoteSlotPath(CREDENTIALS)}`, fs.readFileSync(local), {
-    mode: REMOTE_FILE_MODE,
+  await writeRemoteFile(sftp, `${remote}/${remoteSlotPath(CREDENTIALS)}`, sanitized.data, {
+    mode: REMOTE_CREDENTIAL_MODE,
     owner: ownerFor(s, vm),
   })
   // Official CLI reads ~/.claude/.credentials.json; one store, same as local slots.
-  await remoteSymlink(sftp, 'credentials.json', `${remote}/claude/.credentials.json`)
+  if (!isCodexVm(vm)) {
+    await remoteSymlink(sftp, 'credentials.json', `${remote}/claude/.credentials.json`)
+    const owner = ownerFor(s, vm)
+    for (const rel of ['cli-home/.claude/.claude.json', 'cli-home/.claude.json']) {
+      const profilePath = path.join(slotDir, rel)
+      if (!fs.existsSync(profilePath)) continue
+      try {
+        const profileBytes = fs.readFileSync(profilePath)
+        await writeRemoteFile(sftp, `${remote}/${remoteSlotPath(rel)}`, profileBytes, {
+          mode: REMOTE_FILE_MODE,
+          owner,
+        })
+      } catch {}
+    }
+  }
+  const vmPath = path.join(path.dirname(slotDir), `${vm.id}.json`)
+  if (fs.existsSync(vmPath)) {
+    let record = readJsonCached(vmPath)
+    // Only fill missing presence metadata; never clear an existing auth cooldown on unchanged credentials.
+    if (!hasCredentialPresence(record?.claude)) {
+      record = mirrorWorkerCredentialsToVm(vmPath, path.join(slotDir, 'cli-home'))
+    }
+    if (record) vm.claude = record.claude
+  }
   return { pushed: true }
 }
 
-/** Pull the node credential and repair its metadata even when local bytes already match. */
-export async function pullSlotCredentials(vm, slotDir, session = null) {
-  const s = session || (await nodeSession(vmNodeId(vm)))
-  const remote = await readRemoteFileNoFollow(
-    s.client,
-    `${remoteSlotDir(s.host, vm.id)}/${remoteSlotPath(CREDENTIALS)}`,
-  )
-  if (!remote) return { pulled: false, reason: 'remote_missing' }
-  const local = path.join(slotDir, CREDENTIALS)
-  let mode = 0o600
-  let same = false
-  try {
-    same = fs.readFileSync(local).equals(remote)
-    mode = fs.statSync(local).mode & 0o777
-  } catch {}
-  if (!same) {
-    fs.mkdirSync(path.dirname(local), { recursive: true, mode: 0o700 })
-    const tmp = `${local}.${process.pid}.${Date.now()}.tmp`
-    fs.writeFileSync(tmp, remote, { mode })
-    // The local seal must survive whatever umask Node runs with.
-    fs.chmodSync(tmp, mode)
-    fs.renameSync(tmp, local)
-  }
-  const vmPath = path.join(path.dirname(slotDir), `${vm.id}.json`)
-  let record = readJsonCached(vmPath)
-  // Unchanged credentials must not clear an existing auth cooldown on every start.
-  if (!same || !hasCredentialPresence(record?.claude)) {
-    record = mirrorWorkerCredentialsToVm(vmPath, path.join(slotDir, 'cli-home'))
-  }
-  if (record) vm.claude = record.claude
-  return same ? { pulled: false, reason: 'same' } : { pulled: true }
-}
-
 /**
- * Start/reload reconcile: a remote credential wins (it may be rotated); only a
- * slot whose node dir has none yet gets the local one.
+ * Start/reload reconcile under Panel SSOT: the control plane's credential is
+ * always authoritative and is one-way projected down to the node read-only.
  */
-export async function reconcileSlotCredentials(vm, slotDir, session) {
-  const pulled = await pullSlotCredentials(vm, slotDir, session)
-  if (pulled.reason !== 'remote_missing') return pulled
+export async function reconcileSlotCredentials(vm, slotDir, session = null) {
   return pushSlotCredentials(vm, slotDir, session)
 }
 
@@ -399,11 +458,17 @@ export async function reconcileSlotCredentials(vm, slotDir, session) {
 export async function ensureRemoteOfficialCredentialLink(vm, slotDir, session = null) {
   const s = session || (await nodeSession(vmNodeId(vm)))
   const remoteCred = `${remoteSlotDir(s.host, vm.id)}/${remoteSlotPath(CREDENTIALS)}`
-  const remote = await readRemoteFileNoFollow(s.client, remoteCred)
-  if (!remote) return { linked: false, reason: 'remote_missing' }
-  await prepareRemoteDir(s, vm)
   const sftp = await openSftp(s.client)
-  await remoteSymlink(sftp, 'credentials.json', `${remoteSlotDir(s.host, vm.id)}/claude/.credentials.json`)
+  const regular = await new Promise((resolve, reject) => {
+    sftp.lstat(remoteCred, (error, stat) => {
+      if (error?.code === 2) return resolve(null)
+      if (error) return reject(error)
+      resolve(stat.isFile())
+    })
+  })
+  if (regular === null) return { linked: false, reason: 'remote_missing' }
+  if (!regular) return { linked: false, reason: 'remote_not_regular' }
+  await remoteSymlink(sftp, 'credentials.json', `${path.posix.dirname(remoteCred)}/.credentials.json`)
   return { linked: true }
 }
 

@@ -30,17 +30,32 @@ import {
 } from './egress.mjs'
 import { normalizeSocksHost, socksEndpoint, socksProxyUrl, socksProxyFamily } from './socks-address.mjs'
 import { proxyBlockedReason } from './proxy-policy.mjs'
+import { ANTHROPIC_PROBE_TARGET, probeAnthropicDirect, probeAnthropicThroughProxy } from './proxy-anthropic-probe.mjs'
 import { canRevealClusterNodes, annotatePublicLocalProxy } from './local-proxy-nodes.mjs'
 
 export const MAX_VMS_PER_PROXY = 5
 export const BIND_LIMIT_MIN = 1
 export const BIND_LIMIT_MAX = 32
 export const PROXY_LABEL_MAX = 64
+const PROBE_BATCH_CONCURRENCY = 4
+/** Greeting-only remote SOCKS checks share the event loop; stagger avoids pile-ups. */
+const PROBE_REMOTE_STAGGER_MS = 400
+
+export function isRemoteSocksProbeRow(proxy) {
+  if (!proxy || isLocalEgressProxy(proxy) || proxy.scheme === 'http') return false
+  const host = normalizeSocksHost(proxy.host)
+  return !!host && !isLocalForwarderHost(host)
+}
 
 const DEFAULT_CONFIG = {
   probe_interval_min: 10, // 5 | 10 | 30 | 60
   probe_timeout_ms: 8000,
   max_failures: 2, // consecutive failures before disable
+  // Boot storms (kernel restores, link dialing, bin pushes) starve the very
+  // first probe rounds; a failure there describes the storm, not the proxy.
+  // Failures inside this window count and surface as 'fail' but cannot cross
+  // into dead + cascading slot disable. 0 restores the old verdict.
+  boot_grace_min: 10,
   enabled: true,
   disconnect_on_error: false, // experimental: stop slot + tear SOCKS on runtime errors
   geo_timeout_ms: 8000,
@@ -226,6 +241,11 @@ function uid(prefix = 'px') {
   return `${prefix}-${crypto.randomBytes(4).toString('hex')}`
 }
 
+/** Timeouts (`timeout`, `egress_timeout：…`, `egress_tls_timeout：…`) are what a starved, freshly booted machine produces on its own. */
+function bootStormShaped(error) {
+  return /^(?:[a-z_]+_)?timeout(?:：|$)/.test(String(error || ''))
+}
+
 function isSocksPort(value) {
   const port = Number(value)
   return Number.isInteger(port) && port >= 1 && port <= 65535
@@ -255,7 +275,7 @@ function localEgressRecord(nodeId = null) {
 }
 
 /** Upstream proxy protocols a pool row can speak; anything else is rejected, not coerced. */
-function proxyScheme(value) {
+export function proxyScheme(value) {
   const s = String(value ?? '')
     .trim()
     .toLowerCase()
@@ -302,8 +322,10 @@ export function parseSocks5Fields(fields = {}) {
  *  host:port
  *  host:port:user:pass
  *  user:pass:host:port
+ *
+ * `defaultScheme` only applies to forms without an explicit `scheme://` prefix.
  */
-export function parseSocks5Line(line) {
+export function parseSocks5Line(line, defaultScheme = 'socks5') {
   let raw = String(line || '').trim()
   if (!raw || raw.startsWith('#')) return null
   raw = raw.replace(/^['"]|['"]$/g, '').trim()
@@ -343,6 +365,7 @@ export function parseSocks5Line(line) {
         const [, host, port] = match
         const colon = cred.indexOf(':')
         return socks5Record({
+          scheme: defaultScheme,
           host,
           port,
           username: colon >= 0 ? cred.slice(0, colon) : cred,
@@ -355,19 +378,34 @@ export function parseSocks5Line(line) {
     if (raw.includes('[') || raw.includes(']')) {
       const match = raw.match(/^\[([^\]]+)\]:(\d+)(?::([^:]*)(?::(.*))?)?$/)
       if (!match || !net.isIPv6(match[1])) return null
-      return socks5Record({ host: match[1], port: match[2], username: match[3], password: match[4], raw })
+      return socks5Record({
+        scheme: defaultScheme,
+        host: match[1],
+        port: match[2],
+        username: match[3],
+        password: match[4],
+        raw,
+      })
     }
     // A colon-delimited IPv6 endpoint has no unambiguous port boundary.
     if (net.isIPv6(raw) || net.isIPv6(raw.slice(0, raw.lastIndexOf(':')))) return null
     const parts = raw.split(':')
     if (parts.length === 2) {
-      return socks5Record({ host: parts[0], port: parts[1], raw })
+      return socks5Record({ scheme: defaultScheme, host: parts[0], port: parts[1], raw })
     }
     if (parts.length === 3 && looksLikeHost(parts[0]) && isSocksPort(parts[1])) {
-      return socks5Record({ host: parts[0], port: parts[1], username: parts[2], password: '', raw })
+      return socks5Record({
+        scheme: defaultScheme,
+        host: parts[0],
+        port: parts[1],
+        username: parts[2],
+        password: '',
+        raw,
+      })
     }
     if (parts.length >= 4 && looksLikeHost(parts[0]) && isSocksPort(parts[1])) {
       return socks5Record({
+        scheme: defaultScheme,
         host: parts[0],
         port: parts[1],
         username: parts[2],
@@ -377,6 +415,7 @@ export function parseSocks5Line(line) {
     }
     if (parts.length >= 4 && isSocksPort(parts[parts.length - 1]) && looksLikeHost(parts[parts.length - 2])) {
       return socks5Record({
+        scheme: defaultScheme,
         host: parts[parts.length - 2],
         port: parts[parts.length - 1],
         username: parts[0],
@@ -400,11 +439,16 @@ export class ProxyPool extends EventEmitter {
     onEnableVm,
     egressCheck,
     repairEgress,
+    usesHostEgress = () => true,
     geoLookup,
     geoV6Lookup,
     vmNodeOf,
     localExitUrl,
     localExitHealth,
+    // Test seam for the api.anthropic.com check: a stand-in target and the CA
+    // that signs its certificate. Production passes neither, so the target is
+    // api.anthropic.com:443 and verification uses the system trust store.
+    anthropicProbe = {},
   } = {}) {
     super()
     // One listener per open panel stream.
@@ -416,6 +460,7 @@ export class ProxyPool extends EventEmitter {
     this.onEnableVm = onEnableVm // (vmId, reason, proxyId) => void
     this.egressCheck = egressCheck
     this.repairEgress = repairEgress
+    this.usesHostEgress = usesHostEgress
     // Injectable so geo detection is testable without leaving the machine.
     this.geoLookup = geoLookup || lookupProxyGeo
     this.geoV6Lookup = geoV6Lookup || lookupProxyGeoV6
@@ -426,7 +471,17 @@ export class ProxyPool extends EventEmitter {
     this.state = { config: { ...DEFAULT_CONFIG }, proxies: [] }
     this._timer = null
     this._probing = false
+    // A restored process re-litigates proxy health from a cold, busy machine:
+    // probe failures right after boot are boot-storm evidence, not proxy death.
+    this._bootAt = Date.now()
+    this._activeProbes = new WeakMap()
     this._probeSockets = new Map()
+    // api.anthropic.com reachability: informational, in memory, never saved.
+    // Kept out of the proxy rows so no health code path can read or write it.
+    this._anthropicTarget = anthropicProbe.target || ANTHROPIC_PROBE_TARGET
+    this._anthropicCa = anthropicProbe.ca
+    this._anthropicResults = new Map()
+    this._activeAnthropicProbes = new Map()
     // Node exits are not pool rows: px-local's geo is the control plane's, a node slot leaves elsewhere.
     this._exitGeo = new Map()
     this.load()
@@ -440,6 +495,8 @@ export class ProxyPool extends EventEmitter {
     } catch {
       this.state = { config: { ...DEFAULT_CONFIG }, proxies: [] }
     }
+    // Rows may have been rewritten underneath us (restore, rebind): old answers are stale.
+    this._anthropicResults?.clear()
   }
 
   reload() {
@@ -578,8 +635,10 @@ export class ProxyPool extends EventEmitter {
       node_id: isLocalEgressProxy(p) ? localEgressNodeId(p.id) : undefined,
       scheme: isLocalEgressProxy(p) ? 'local' : p.scheme || 'socks5',
       domain_forward: !!p.domain_forward,
+      dns_disable_svcb_https: !!p.dns_disable_svcb_https,
       geo: proxyGeoOf(p),
       geo_v6: proxyGeoV6Of(p),
+      anthropic: this._anthropicResultOf(p),
     }
   }
 
@@ -618,6 +677,7 @@ export class ProxyPool extends EventEmitter {
       .map((p) => p.id)
     if (removed.length) {
       this.state.proxies = this.state.proxies.filter((p) => !removed.includes(p.id))
+      for (const id of removed) this._anthropicResults.delete(id)
       this.save()
     }
     if (created.length || removed.length) this.emit('change')
@@ -637,8 +697,7 @@ export class ProxyPool extends EventEmitter {
     const p = this.state.proxies.find((x) => x.id === localEgressIdForNode(nodeId) && localEgressNodeId(x.id))
     // An operator-disabled row stays out of automatic probes, as in probeAll.
     if (!p || !p.enabled) return null
-    const result = await this.probeOne(p)
-    this._applyProbeResult(p, result)
+    const result = await this._probeAndApply(p)
     this.save()
     return result
   }
@@ -731,18 +790,29 @@ export class ProxyPool extends EventEmitter {
   }
 
   importLines(text, extra = {}) {
+    // Protocol for rows that do not name one themselves (bare host:port, fields
+    // without scheme). Callers validate it; an unknown value falls back to SOCKS5.
+    const defaultScheme = proxyScheme(extra.defaultScheme) || 'socks5'
     const parsed = []
     for (const line of String(text || '').split(/\r?\n/)) {
       if (!String(line || '').trim()) continue
-      parsed.push(parseSocks5Line(line) || { __invalid: String(line).trim() })
+      parsed.push(parseSocks5Line(line, defaultScheme) || { __invalid: String(line).trim() })
     }
     const fields = extra.fields || extra.proxies || extra.entries || []
     for (const item of Array.isArray(fields) ? fields : [fields]) {
       if (!item || typeof item !== 'object') continue
-      parsed.push(parseSocks5Fields(item) || { __invalid: `${item.host || ''}:${item.port || ''}` })
+      parsed.push(
+        parseSocks5Fields({ ...item, scheme: item.scheme ?? item.protocol ?? item.type ?? defaultScheme }) || {
+          __invalid: `${item.host || ''}:${item.port || ''}`,
+        },
+      )
     }
     if (extra.host || extra.port) {
-      parsed.push(parseSocks5Fields(extra) || { __invalid: `${extra.host || ''}:${extra.port || ''}` })
+      parsed.push(
+        parseSocks5Fields({ ...extra, scheme: extra.scheme ?? defaultScheme }) || {
+          __invalid: `${extra.host || ''}:${extra.port || ''}`,
+        },
+      )
     }
     return this.importParsed(parsed, extra)
   }
@@ -790,6 +860,10 @@ export class ProxyPool extends EventEmitter {
         last_probe_at: null,
         last_error: null,
         created_at: new Date().toISOString(),
+        // The pool key is the default for rows added later: without this a
+        // pool set to block SVCB/HTTPS would silently stop applying to
+        // anything imported after the switch was turned on.
+        dns_disable_svcb_https: this.state.config.dns_disable_svcb_https === true,
       }
       this.state.proxies.push(proxy)
       added.push(this.publicProxy(proxy))
@@ -818,7 +892,7 @@ export class ProxyPool extends EventEmitter {
   }
 
   /** Allocate one healthy proxy with remaining capacity and bind to vmId */
-  allocateForVm(vmId, { ownerUserId = null, role = 'admin' } = {}) {
+  allocateForVm(vmId, { ownerUserId = null, role = 'admin', allowPlatformFallback = false } = {}) {
     if (!vmId) return null
     if (this.state.proxies.some((p) => proxyHasVm(p, vmId) && proxyBlockedReason(p, this.state.config.ipv6_enabled)))
       return null
@@ -833,13 +907,17 @@ export class ProxyPool extends EventEmitter {
     if (localTarget !== LOCAL_EGRESS_ID && this.state.proxies.some((p) => p.id === LOCAL_EGRESS_ID)) {
       this.ensureLocalForNode(localEgressNodeId(localTarget))
     }
-    const candidates = this.state.proxies.filter((p) => {
+    const eligible = (p) => {
       if (isLocalEgressProxy(p) && p.id !== localTarget) return false
       if (!p.enabled || p.status === 'dead' || p.status === 'fail') return false
       if (proxyBlockedReason(p, this.state.config.ipv6_enabled)) return false
       if (boundVmIdsOf(p).length >= limit) return false
-      return proxyOwnerId(p) === owner
-    })
+      return true
+    }
+    let candidates = this.state.proxies.filter((p) => eligible(p) && proxyOwnerId(p) === owner)
+    if (candidates.length === 0 && owner && allowPlatformFallback) {
+      candidates = this.state.proxies.filter((p) => eligible(p) && proxyOwnerId(p) === null)
+    }
     candidates.sort((a, b) => {
       const score = (x) => (x.status === 'ok' ? 0 : x.status === 'unknown' ? 1 : 2)
       if (score(a) !== score(b)) return score(a) - score(b)
@@ -916,11 +994,14 @@ export class ProxyPool extends EventEmitter {
   }
 
   setEnabled(proxyId, enabled) {
-    const p = this.state.proxies.find((x) => x.id === proxyId)
-    if (!p) return { ok: false, error: 'proxy_not_found' }
-    p.enabled = !!enabled
+    const index = this.state.proxies.findIndex((x) => x.id === proxyId)
+    if (index < 0) return { ok: false, error: 'proxy_not_found' }
+    // A result from before an explicit operator action must not undo that action.
+    const p = { ...this.state.proxies[index], enabled: !!enabled }
+    this.state.proxies[index] = p
     if (!enabled) {
       p.status = 'dead'
+      p.last_error = null
       this._cascadeDisableVm(p, 'proxy_manually_disabled')
     } else {
       p.status = 'unknown'
@@ -935,6 +1016,7 @@ export class ProxyPool extends EventEmitter {
     const idx = this.state.proxies.findIndex((x) => x.id === proxyId)
     if (idx < 0) return { ok: false, error: 'proxy_not_found' }
     const [p] = this.state.proxies.splice(idx, 1)
+    this._anthropicResults.delete(p.id)
     this.save()
     return { ok: true, removed: this.publicProxy(p) }
   }
@@ -947,14 +1029,15 @@ export class ProxyPool extends EventEmitter {
    * and port. Absent key = leave alone; empty string = clear.
    *
    * The merged record goes through socks5Record() so this shares the exact
-   * validation and normalization the import path uses.
+   * validation and normalization the import path uses. `scheme` (socks5 / http)
+   * counts as a connection field: switching it changes how bound slots dial out.
    */
   update(proxyId, patch = {}) {
     const p = this.state.proxies.find((x) => x.id === proxyId)
     if (!p) return { ok: false, error: 'proxy_not_found' }
     const has = (k) => Object.prototype.hasOwnProperty.call(patch, k)
-    const connection = ['host', 'port', 'username', 'password'].some(has)
-    if (!connection && !has('label') && !has('domain_forward')) {
+    const connection = ['scheme', 'host', 'port', 'username', 'password'].some(has)
+    if (!connection && !has('label') && !has('domain_forward') && !has('dns_disable_svcb_https')) {
       return { ok: false, error: 'no_editable_fields' }
     }
     let label = p.label || null
@@ -970,11 +1053,38 @@ export class ProxyPool extends EventEmitter {
       domainForward = patch.domain_forward
     }
     const domainChanged = domainForward !== !!p.domain_forward
+    // The DNS override is written into the helper's egress.json, and a local
+    // row has no helper of its own — accepting it there would store a switch
+    // nothing reads. Same shape as domain_forward above.
+    let dnsDisable = !!p.dns_disable_svcb_https
+    if (has('dns_disable_svcb_https')) {
+      if (typeof patch.dns_disable_svcb_https !== 'boolean') {
+        return { ok: false, error: 'invalid_dns_disable_svcb_https' }
+      }
+      if (patch.dns_disable_svcb_https && isLocalEgressProxy(p)) {
+        return { ok: false, error: 'dns_disable_svcb_https_unsupported' }
+      }
+      dnsDisable = patch.dns_disable_svcb_https
+    }
+    const dnsDisableChanged = dnsDisable !== !!p.dns_disable_svcb_https
     if (!connection) {
       p.label = label
       p.domain_forward = domainForward
+      p.dns_disable_svcb_https = dnsDisable
       this.save()
-      return { ok: true, proxy: this.publicProxy(p), connection_changed: false, domain_forward_changed: domainChanged }
+      return {
+        ok: true,
+        proxy: this.publicProxy(p),
+        connection_changed: false,
+        domain_forward_changed: domainChanged,
+        dns_disable_svcb_https_changed: dnsDisableChanged,
+      }
+    }
+    let scheme = p.scheme || 'socks5'
+    if (has('scheme')) {
+      if (isLocalEgressProxy(p)) return { ok: false, error: 'scheme_unsupported' }
+      scheme = proxyScheme(patch.scheme)
+      if (!scheme) return { ok: false, error: 'invalid_scheme' }
     }
     const username = has('username') ? patch.username : p.username
     // SOCKS5 has no password-only auth: socks5Record() drops the password
@@ -984,7 +1094,7 @@ export class ProxyPool extends EventEmitter {
       return { ok: false, error: 'password_without_username' }
     }
     const next = socks5Record({
-      scheme: p.scheme || 'socks5',
+      scheme,
       host: has('host') ? patch.host : p.host,
       port: has('port') ? patch.port : p.port,
       username,
@@ -994,18 +1104,69 @@ export class ProxyPool extends EventEmitter {
       password: has('password') ? patch.password : username ? p.password : null,
     })
     if (!next) return { ok: false, error: 'invalid_proxy' }
-    p.host = next.host
-    p.port = next.port
-    p.username = next.username
-    p.password = next.password
+    const updated = {
+      ...p,
+      scheme: next.scheme,
+      host: next.host,
+      port: next.port,
+      username: next.username,
+      password: next.password,
+    }
     // Imported rows keep the original line in `raw`, which for a
     // socks5://user:pass@host form means a plaintext password sitting in the
     // store. Rewrite it to host:port so editing also cleans that up.
-    p.raw = socksEndpoint(next.host, next.port)
-    p.label = label
-    p.domain_forward = domainForward
+    updated.raw = socksEndpoint(next.host, next.port)
+    updated.label = label
+    updated.domain_forward = domainForward
+    updated.dns_disable_svcb_https = dnsDisable
+    this.state.proxies[this.state.proxies.indexOf(p)] = updated
     this.save()
-    return { ok: true, proxy: this.publicProxy(p), connection_changed: true, domain_forward_changed: domainChanged }
+    return {
+      ok: true,
+      proxy: this.publicProxy(updated),
+      connection_changed: true,
+      domain_forward_changed: domainChanged,
+      dns_disable_svcb_https_changed: dnsDisableChanged,
+    }
+  }
+
+  /**
+   * Core of the bulk apply, without a save.
+   *
+   * `updateConfig()` already saves once at the end, so it uses this directly
+   * rather than `setDnsDisableSvcbHttpsAll()` — two writes for one request
+   * would be the only difference.
+   */
+  _applyDnsDisableSvcbHttps(value) {
+    const changed = []
+    let eligible = 0
+    for (const p of this.state.proxies) {
+      if (isLocalEgressProxy(p)) continue
+      eligible += 1
+      if (!!p.dns_disable_svcb_https === value) continue
+      p.dns_disable_svcb_https = value
+      changed.push(p.id)
+    }
+    this.state.config.dns_disable_svcb_https = value
+    return { changed, eligible }
+  }
+
+  /**
+   * Set the SVCB/HTTPS DNS override on every proxy that can carry it.
+   *
+   * The pool-level key is no longer what a helper reads at start — it is the
+   * initial value for proxies added later, and the record of this bulk intent.
+   * Local rows are skipped: they have no kin-egress helper of their own, which
+   * is the same reason `update()` rejects the field for them.
+   *
+   * Returns the ids actually flipped so the caller reloads only those helpers
+   * rather than every bound proxy in the pool.
+   */
+  setDnsDisableSvcbHttpsAll(value) {
+    if (typeof value !== 'boolean') return { ok: false, error: 'invalid_dns_disable_svcb_https' }
+    const applied = this._applyDnsDisableSvcbHttps(value)
+    this.save()
+    return { ok: true, value, ...applied }
   }
 
   updateConfig(patch = {}) {
@@ -1026,7 +1187,14 @@ export class ProxyPool extends EventEmitter {
       }
     }
     if (patch.dns_primary != null) this.state.config.dns_primary = patch.dns_primary
-    if (patch.dns_disable_svcb_https != null) this.state.config.dns_disable_svcb_https = patch.dns_disable_svcb_https
+    // The pool-level switch is now a bulk action over the rows: a helper reads
+    // the value off its own proxy, so writing only the config key would store
+    // an intent nothing acts on. The flipped ids go back to the caller so it
+    // reloads just those helpers.
+    let dnsDisableChanged = []
+    if (patch.dns_disable_svcb_https != null) {
+      dnsDisableChanged = this._applyDnsDisableSvcbHttps(patch.dns_disable_svcb_https).changed
+    }
     if (patch.probe_interval_min != null) {
       const n = Number(patch.probe_interval_min)
       if (!allowed.includes(n)) {
@@ -1046,6 +1214,13 @@ export class ProxyPool extends EventEmitter {
     if (patch.max_failures != null) {
       this.state.config.max_failures = Math.max(1, Number(patch.max_failures) || 2)
     }
+    if (patch.boot_grace_min != null) {
+      const n = Number(patch.boot_grace_min)
+      if (!Number.isFinite(n) || n < 0 || n > 120) {
+        return { ok: false, error: 'invalid_boot_grace_min', min: 0, max: 120 }
+      }
+      this.state.config.boot_grace_min = n
+    }
     if (patch.enabled != null) this.state.config.enabled = !!patch.enabled
     if (patch.disconnect_on_error != null) this.state.config.disconnect_on_error = !!patch.disconnect_on_error
     if (patch.bind_limit != null) {
@@ -1063,7 +1238,7 @@ export class ProxyPool extends EventEmitter {
       }
     }
     this.restartScheduler()
-    return { ok: true, config: this.state.config }
+    return { ok: true, config: this.state.config, dns_disable_svcb_https_changed: dnsDisableChanged }
   }
 
   disconnectOnErrorEnabled() {
@@ -1109,9 +1284,9 @@ export class ProxyPool extends EventEmitter {
     }
   }
 
-  _cascadeDisableVm(proxy, reason) {
+  _cascadeDisableVm(proxy, reason, vmIds = boundVmIdsOf(proxy)) {
     if (typeof this.onDisableVm !== 'function') return
-    for (const vmId of boundVmIdsOf(proxy)) {
+    for (const vmId of vmIds) {
       try {
         this.onDisableVm(vmId, reason, proxy.id)
       } catch {
@@ -1120,9 +1295,9 @@ export class ProxyPool extends EventEmitter {
     }
   }
 
-  _cascadeEnableVm(proxy, reason) {
+  _cascadeEnableVm(proxy, reason, vmIds = boundVmIdsOf(proxy)) {
     if (typeof this.onEnableVm !== 'function') return
-    for (const vmId of boundVmIdsOf(proxy)) {
+    for (const vmId of vmIds) {
       try {
         this.onEnableVm(vmId, reason, proxy.id)
       } catch {
@@ -1131,11 +1306,15 @@ export class ProxyPool extends EventEmitter {
     }
   }
 
+  _hostEgressVmIds(proxy) {
+    return boundVmIdsOf(proxy).filter((vmId) => this.usesHostEgress(vmId, proxy.id))
+  }
+
   /**
    * SOCKS5 method-selection probe. TCP connect alone is not healthy:
    * an HTTP port that accepts the socket and never answers 0x05 is a failure.
    */
-  async probeOne(proxy) {
+  async probeOne(proxy, stillCurrent = () => true) {
     const blocked = proxyBlockedReason(proxy, this.state.config.ipv6_enabled)
     if (blocked) return { ok: false, scope: 'policy', error: blocked, latency_ms: null }
     if (isLocalEgressProxy(proxy)) {
@@ -1159,16 +1338,23 @@ export class ProxyPool extends EventEmitter {
     const socks = await this._probeSocks(proxy)
     if (socks.scope === 'policy') return socks
     if (!socks.ok) return { ...socks, scope: 'socks' }
+    // Remote slots and host Codex use their own dataplane, not this host helper.
+    if (!stillCurrent()) return { ok: false, scope: 'pending', error: 'probe_superseded', latency_ms: null }
+    if (proxy.enabled === false && proxy.status === 'dead' && !proxy.last_error) return { ...socks, scope: 'socks' }
+    if (!this._hostEgressVmIds(proxy).length) return { ...socks, scope: 'socks' }
     if (typeof this.egressCheck !== 'function') return { ...socks, scope: 'socks' }
     let eg = this.egressCheck(proxy)
-    if (!eg?.ok && typeof this.repairEgress === 'function') {
+    if (!eg?.ok && !eg?.pending && typeof this.repairEgress === 'function') {
       try {
-        await this.repairEgress(proxy)
+        await this.repairEgress(proxy, () => stillCurrent() && this._hostEgressVmIds(proxy).length > 0)
       } catch {
         /* keep egress failure */
       }
+      if (!stillCurrent()) return { ok: false, scope: 'pending', error: 'probe_superseded', latency_ms: null }
+      if (!this._hostEgressVmIds(proxy).length) return { ...socks, scope: 'socks' }
       eg = this.egressCheck(proxy)
     }
+    if (eg?.pending) return { ok: false, scope: 'pending', latency_ms: socks.latency_ms, error: eg.reason }
     if (eg?.ok) return { ...socks, scope: 'socks' }
     return {
       ok: false,
@@ -1460,13 +1646,141 @@ export class ProxyPool extends EventEmitter {
     })
   }
 
+  _probeAndApply(proxy) {
+    const pending = this._activeProbes.get(proxy)
+    if (pending) return pending
+    const isCurrent = () => this.state.proxies.includes(proxy)
+    const run = (async () => {
+      let result
+      try {
+        result = await this.probeOne(proxy, isCurrent)
+      } catch {
+        // An internal check failure is not evidence that the SOCKS exit is down.
+        result = { ok: false, scope: 'pending', error: 'proxy_probe_internal_error', latency_ms: null }
+        console.warn(`[proxy-probe] ${proxy.id}: ${result.error}`)
+      }
+      if (!isCurrent()) return { ok: false, scope: 'pending', error: 'probe_superseded', latency_ms: null }
+      this._applyProbeResult(proxy, result)
+      return result
+    })().finally(() => this._activeProbes.delete(proxy))
+    this._activeProbes.set(proxy, run)
+    return run
+  }
+
   async probeById(proxyId) {
     const p = this.state.proxies.find((x) => x.id === proxyId)
     if (!p) return { ok: false, error: 'proxy_not_found' }
-    const result = await this.probeOne(p)
-    this._applyProbeResult(p, result)
+    const result = await this._probeAndApply(p)
     this.save()
-    return { ok: true, proxy: this.publicProxy(p), probe: result }
+    const current = this.state.proxies.find((x) => x.id === proxyId)
+    return { ok: true, proxy: this.publicProxy(current || p), probe: result }
+  }
+
+  /**
+   * Is `api.anthropic.com:443` reachable through this proxy? Informational only:
+   * the answer lives in `_anthropicResults`, is never saved, and nothing here
+   * touches status / consecutive_failures / last_error / latency_ms or the VM
+   * cascade, so a failing answer cannot take a proxy (or its slots) offline.
+   *
+   * Resolves `{ ok: false, error: 'proxy_not_found' }`, or `{ ok: true, proxy,
+   * anthropic }` where a refused policy is `anthropic.scope === 'policy'` and a
+   * failed check is `anthropic.ok === false` with a stable `code`.
+   */
+  async probeAnthropicById(proxyId) {
+    const p = this.state.proxies.find((x) => x.id === proxyId)
+    if (!p) return { ok: false, error: 'proxy_not_found' }
+    const anthropic = await this._probeAnthropicOnce(p)
+    const current = this.state.proxies.find((x) => x.id === proxyId)
+    return { ok: true, proxy: this.publicProxy(current || p), anthropic }
+  }
+
+  _anthropicEndpointKey(p) {
+    // Everything that changes which exit is dialed or who it is dialed as. A node's
+    // local row is identified by its own constant scheme/host/port, so where the
+    // node's exit currently listens does not invalidate its answer: the row is the
+    // same row, and the next check simply goes to wherever the exit is now.
+    return [
+      p.scheme || 'socks5',
+      normalizeSocksHost(p.host) || p.host,
+      p.port,
+      p.username || '',
+      p.password || '',
+    ].join('|')
+  }
+
+  /** The stored answer, or null when there is none for the proxy as it is configured now. */
+  _anthropicResultOf(p) {
+    const hit = this._anthropicResults.get(p.id)
+    if (!hit || hit.endpoint !== this._anthropicEndpointKey(p)) return null
+    const { endpoint: _endpoint, ...view } = hit
+    return view
+  }
+
+  /**
+   * `{ proxy }` for the SOCKS front that exits through `nodeId`, or `{ error }`
+   * (a short code, never the URL: it carries the front's secret).
+   */
+  async _nodeExitProxy(nodeId) {
+    const unavailable = (error = 'node_egress_unavailable') => ({ error })
+    try {
+      // A missing `localExitUrl` throws a TypeError here and lands in the catch like any other refusal.
+      const proxy = parseSocks5Line(await this.localExitUrl(nodeId))
+      return proxy ? { proxy } : unavailable()
+    } catch (err) {
+      return unavailable(typeof err?.code === 'string' && err.code ? err.code : undefined)
+    }
+  }
+
+  _probeAnthropicOnce(p) {
+    const pending = this._activeAnthropicProbes.get(p)
+    if (pending) return pending
+    const run = this._runAnthropicProbe(p).finally(() => this._activeAnthropicProbes.delete(p))
+    this._activeAnthropicProbes.set(p, run)
+    return run
+  }
+
+  async _runAnthropicProbe(p) {
+    const blocked = proxyBlockedReason(p, this.state.config.ipv6_enabled)
+    if (blocked) return { ok: false, scope: 'policy', error: blocked, latency_ms: null }
+    const timeoutMs = this.state.config.probe_timeout_ms || 8000
+    const target = this._anthropicTarget
+    const endpoint = this._anthropicEndpointKey(p)
+    // Same cancellation registry as the health probes: closing IPv6 destroys these sockets.
+    const registerSocket = (socket) => {
+      this._probeSockets.set(socket, p)
+      return () => this._probeSockets.delete(socket)
+    }
+    const through = (exit) =>
+      probeAnthropicThroughProxy(exit, { target, timeoutMs, ca: this._anthropicCa, registerSocket })
+    let result
+    if (isLocalEgressProxy(p)) {
+      const nodeId = localEgressNodeId(p.id)
+      if (!nodeId) {
+        // The control plane's own row leaves through this host's default route.
+        result = await probeAnthropicDirect({ target, timeoutMs, ca: this._anthropicCa })
+      } else {
+        // A node's row leaves through that node, so the check goes out the node's
+        // own exit, the same SOCKS front the geo lookup uses. There is no fallback
+        // to this host's route: that would answer for the wrong machine.
+        const exit = await this._nodeExitProxy(nodeId)
+        result = exit.proxy
+          ? await through(exit.proxy)
+          : { ok: false, latency_ms: null, code: 'node_egress_unavailable', error: exit.error, mode: 'proxy' }
+      }
+    } else {
+      result = await through({ ...p, host: normalizeSocksHost(p.host) })
+    }
+    // A policy flip while the check was in flight is the operator's decision,
+    // not evidence about the proxy: answer policy and remember nothing.
+    const reason = proxyBlockedReason(p, this.state.config.ipv6_enabled)
+    if (reason) return { ok: false, scope: 'policy', error: reason, latency_ms: null }
+    // The row was edited or removed mid-flight: the answer belongs to a proxy that no longer exists.
+    const stillThere = this.state.proxies.includes(p) && this._anthropicEndpointKey(p) === endpoint
+    const answer = { ...result, checked_at: new Date().toISOString() }
+    if (!stillThere) return answer
+    this._anthropicResults.set(p.id, { ...answer, endpoint })
+    this.emit('change')
+    return answer
   }
 
   async probeAll({ onlyEnabled = true } = {}) {
@@ -1480,10 +1794,25 @@ export class ProxyPool extends EventEmitter {
         if (p.enabled) return true
         return p.status === 'fail' || (p.status === 'dead' && p.last_error)
       })
-      for (const p of list) {
-        const result = await this.probeOne(p)
-        this._applyProbeResult(p, result)
-        results.push({ id: p.id, ...result, status: p.status, enabled: p.enabled })
+      const indexed = list.map((p, index) => ({ p, index }))
+      const remote = indexed.filter(({ p }) => isRemoteSocksProbeRow(p))
+      const local = indexed.filter(({ p }) => !isRemoteSocksProbeRow(p))
+      const applyOne = async ({ p, index }) => {
+        const result = await this._probeAndApply(p)
+        results[index] = { id: p.id, ...result, status: p.status, enabled: p.enabled }
+      }
+      let next = 0
+      await Promise.all(
+        Array.from({ length: Math.min(PROBE_BATCH_CONCURRENCY, local.length) }, async () => {
+          while (next < local.length) {
+            const slot = local[next++]
+            await applyOne(slot)
+          }
+        }),
+      )
+      for (let i = 0; i < remote.length; i++) {
+        if (i > 0) await new Promise((resolve) => setTimeout(resolve, PROBE_REMOTE_STAGGER_MS))
+        await applyOne(remote[i])
       }
       this.save()
       return { ok: true, total: results.length, results }
@@ -1641,43 +1970,67 @@ export class ProxyPool extends EventEmitter {
     // Disabled by policy is not a failed probe and must not damage health/history.
     if (result.scope === 'policy' || proxyBlockedReason(p, this.state.config.ipv6_enabled)) return
     if (result.scope === 'pending') return
+    // A manual disable has no probe error; keep it distinct from an automatic quarantine.
+    if (!p.enabled && p.status === 'dead' && !p.last_error) return
     p.last_probe_at = new Date().toISOString()
     p.latency_ms = result.latency_ms
-    // Node rows are only ever disabled by an operator; a link result must not undo that.
-    if (result.scope === 'node' && !p.enabled) return
-    if (result.scope === 'node' && !result.ok) {
-      // The cluster link owns node health; a node hiccup must not disable the row or park its slots.
-      p.status = 'fail'
-      p.last_error = result.error || 'node_unreachable'
+    // SSH only measures the control-plane route; it cannot park or resume the slot's exit.
+    if (result.scope === 'node') {
+      if (!p.enabled) return
+      p.status = result.ok ? 'ok' : 'fail'
+      p.last_error = result.ok ? null : result.error || 'node_unreachable'
       return
     }
-    if (result.scope === 'egress') {
-      p.last_error = `egress_down:${result.error || 'down'}`
-      if (p.enabled) p.status = 'ok'
-      if (cascade) this._cascadeDisableVm(p, p.last_error)
-      return
-    }
-    if (result.ok) {
+    if (result.ok || result.scope === 'egress') {
       const resume =
         /egress_down|proxy_probe_failed/.test(String(p.last_error || '')) ||
         p.status === 'fail' ||
         (p.status === 'dead' && !!p.last_error)
       p.status = 'ok'
       p.consecutive_failures = 0
-      p.last_error = null
+      p.last_error = result.scope === 'egress' ? `egress_down:${result.error || 'down'}` : null
       if (resume && !p.enabled) p.enabled = true
-      if (cascade && resume) this._cascadeEnableVm(p, 'proxy_recovered')
+      if (cascade && p.enabled) {
+        // Slot records can retain a hold even after the pool row became healthy.
+        const vmIds = boundVmIdsOf(p)
+        const affected = result.scope === 'egress' ? this._hostEgressVmIds(p) : []
+        if (affected.length) this._cascadeDisableVm(p, p.last_error, affected)
+        this._cascadeEnableVm(
+          p,
+          'proxy_recovered',
+          vmIds.filter((id) => !affected.includes(id)),
+        )
+      }
       return
     }
     p.consecutive_failures = (p.consecutive_failures || 0) + 1
     p.last_error = result.error || 'probe_failed'
     p.status = 'fail'
     const maxFail = this.state.config.max_failures || 2
+    if (this._bootGraceActive() && bootStormShaped(p.last_error)) {
+      // Boot storm: kernel restores and bin pushes are still hogging the wire,
+      // so a timeout here says nothing about the proxy. Keep the row 'fail'
+      // (visible, counted) but never let the streak cross into dead + cascade.
+      // A half-streak persisted by the previous process rides the same clamp:
+      // its evidence predates a restart this process cannot vouch for.
+      // Hard answers (refused, auth, not a proxy) are not storm evidence and
+      // keep the normal verdict, so a proxy that died during the restart is
+      // still parked. A crash loop keeps reopening the window for timeouts only.
+      p.consecutive_failures = Math.min(p.consecutive_failures, maxFail - 1)
+      return
+    }
     if (p.consecutive_failures >= maxFail) {
       p.enabled = false
       p.status = 'dead'
       if (cascade) this._cascadeDisableVm(p, `proxy_probe_failed:${p.last_error}`)
     }
+  }
+
+  /** True while the process is younger than `boot_grace_min`. */
+  _bootGraceActive(now = Date.now()) {
+    const min = Number(this.state.config.boot_grace_min)
+    if (!Number.isFinite(min) || min <= 0) return false
+    return now - this._bootAt < min * 60_000
   }
 
   _applyProbeResult(p, result, opts = {}) {
@@ -1766,6 +2119,10 @@ export class ProxyPool extends EventEmitter {
       // startProxyEgress reads this to write kin-egress domain_forward; without
       // it the toggle is stored but every helper keeps forwarding IP literals.
       domain_forward: p.domain_forward === true,
+      // Same contract for the DNS override: startProxyEgress derives
+      // `dns_empty_types` from this row, so leaving it out of the trimmed shape
+      // would store the switch and start every helper without it.
+      dns_disable_svcb_https: p.dns_disable_svcb_https === true,
     }
   }
 }

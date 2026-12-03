@@ -7,6 +7,8 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { ThinkingOwnerStore } from '../../src/lib/pool/thinking-owner.mjs'
+import { activateFixture, seedEncryptedPackage } from '../fixtures/crag-license.mjs'
+import { CRS_OFFICIAL_CLI_SYSTEM } from '../../src/lib/identity/crs-persona.mjs'
 
 // Unix socket 在 Windows 上不可用，和 go-worker-client.test.mjs 的 unixTest 保持一致。
 const unixTest = process.platform === 'win32' ? test.skip : test
@@ -15,7 +17,7 @@ const unixTest = process.platform === 'win32' ? test.skip : test
  * 假槽位 kernel：/internal/health 报告就绪，推理路由记下收到的 envelope 并回一段完整 SSE。
  * Body remains the worker envelope; headers must come from the CLI send boundary.
  */
-async function fakeKernel({ health = {} } = {}) {
+async function fakeKernel({ health = {}, tool } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-outbound-log-'))
   const runDir = path.join(root, 'vm-01', 'run')
   const homeDir = path.join(root, 'vm-01', 'cli-home')
@@ -62,10 +64,23 @@ async function fakeKernel({ health = {} } = {}) {
         usage: { input_tokens: 1, output_tokens: 0 },
       },
     })
-    send({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
-    send({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } })
+    const issued = posted.length === 1 && tool
+    if (issued) {
+      send({ type: 'content_block_start', index: 0, content_block: { ...issued, input: {} } })
+      const input = JSON.stringify(issued.input)
+      for (const partial_json of [input.slice(0, 3), input.slice(3)]) {
+        send({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json } })
+      }
+    } else {
+      send({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+      send({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } })
+    }
     send({ type: 'content_block_stop', index: 0 })
-    send({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } })
+    send({
+      type: 'message_delta',
+      delta: { stop_reason: issued ? 'tool_use' : 'end_turn' },
+      usage: { output_tokens: 1 },
+    })
     send({ type: 'message_stop' })
     res.end()
   })
@@ -75,6 +90,7 @@ async function fakeKernel({ health = {} } = {}) {
   })
   const vm = {
     id: 'vm-01',
+    dataplane: 'wrap',
     runtime: { worker_socket: socket, kernel_socket: socket, worker_run_dir: runDir, worker_token_file: tokenFile },
   }
   return {
@@ -113,23 +129,33 @@ function fakeResponse() {
       writes.push(String(chunk))
       return true
     },
-    end() {},
+    end(chunk) {
+      if (chunk != null) writes.push(String(chunk))
+    },
     finish() {
       listeners.finish?.()
     },
   }
 }
 
-function protocolHarness(kernel, routing = { compatibility: {}, failover: {} }, interceptRules = []) {
+function protocolHarness(
+  kernel,
+  routing = { compatibility: {}, failover: {} },
+  interceptRules = [],
+  admitCragInference,
+) {
   const finished = []
   const preparedCandidates = []
   const handler = createHandleProtocol({
-    json: (res, status) => {
+    admitCragInference,
+    json: (res, status, body) => {
       res.statusCode = status
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify(body))
       return status
     },
     writeSSEHeaders(res) {
-      res.headersSent = true
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
     },
     readBody: async (req) => req.body,
     requireAuth: () => true,
@@ -183,9 +209,75 @@ function protocolHarness(kernel, routing = { compatibility: {}, failover: {} }, 
   return { handler, finished, preparedCandidates, request }
 }
 
+unixTest('public JSON and SSE requests reject before worker POST, then resume when admission recovers', async (t) => {
+  const kernel = await fakeKernel({ health: { runtime_variant: 'crag-v2', ready_slots: 1 } })
+  const previous = process.env.KIN_KERNEL_BIN
+  t.after(async () => {
+    if (previous === undefined) delete process.env.KIN_KERNEL_BIN
+    else process.env.KIN_KERNEL_BIN = previous
+    await kernel.close()
+  })
+  process.env.KIN_KERNEL_BIN = path.join(kernel.root, 'kin-kernel')
+  seedEncryptedPackage(kernel.root)
+  activateFixture(kernel.root, kernel.selected.vm)
+  kernel.selected.exec.projectRoot = kernel.root
+  const code = 'license_crag_host_over_quota'
+  let overQuota = true
+  const { handler } = protocolHarness(kernel, { inference: { engine: 'rust' }, failover: {} }, [], () =>
+    overQuota
+      ? {
+          ok: false,
+          status: 403,
+          terminalState: 'rejected',
+          upstreamExecutions: 0,
+          committed: false,
+          body: { type: 'error', error: { type: 'permission_error', code, message: 'CRAG host capacity exceeded' } },
+        }
+      : null,
+  )
+  const server = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    req.body = JSON.parse(Buffer.concat(chunks))
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { id: 'key-1' }
+    await handler.handleProtocol(req, res, 'anthropic.messages', '/v1/messages')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const send = (stream) =>
+    fetch(`http://127.0.0.1:${server.address().port}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'user-agent': 'claude-cli/2.1.304 (external, cli)' },
+      body: JSON.stringify({
+        model: 'claude-haiku-4-5',
+        max_tokens: 32,
+        stream,
+        messages: [{ role: 'user', content: 'pong' }],
+      }),
+    })
+  for (const stream of [false, true]) {
+    const response = await send(stream)
+    assert.equal(response.status, 403)
+    assert.equal((await response.json()).error.code, code)
+  }
+  assert.equal(kernel.posted.length, 0)
+  overQuota = false
+  for (const stream of [false, true]) {
+    const response = await send(stream)
+    assert.equal(response.status, 200)
+    assert.match(await response.text(), /message/)
+  }
+  assert.equal(kernel.posted.length, 2)
+})
+
 unixTest('debug log uses final CLI headers, hides internal events and never substitutes envelope headers', async () => {
-  const kernel = await fakeKernel()
-  const { handler, finished, request } = protocolHarness(kernel)
+  const kernel = await fakeKernel({ health: { runtime_variant: 'cli-node', dataplane: 'wrap' } })
+  const { handler, finished, request } = protocolHarness(kernel, {
+    inference: { dataplane: 'wrap', health_ttl_ms: 0 },
+    compatibility: {},
+    failover: {},
+  })
   // 路由只检查宿主 kernel 路径非空才放行这一跳；真正接请求的是上面的假 kernel socket。
   const prevKernelBin = process.env.KIN_KERNEL_BIN
   process.env.KIN_KERNEL_BIN = path.join(kernel.root, 'kin-kernel')
@@ -243,15 +335,37 @@ const ordinaryHealth = { runtime_variant: 'cli-node', capabilities: [] }
 const trustedCwd = '/synthetic/trusted-workspace'
 const publicCwd = '/synthetic/public-cwd-must-not-win'
 const cwdTag = (cwd) => `<cwd>\n${cwd}\n</cwd>`
+// The public handler relocates a non Claude Code caller's system (these
+// fixtures do not send official Claude Code headers) to the head of the first
+// user message before any hop renders (third-party-system.mjs). A valid <cwd>
+// declaration still becomes caller_cwd and is not relocated with the text.
+//
+// What is left in `system` after that relocation is only the official CLI
+// identity line the gateway itself injects. Since #1731 that placeholder is
+// dropped instead of forwarded as crag_prompt: the CRAG kernel *is* the
+// official CLI and already carries that identity, so sending it again only
+// bills Extra Usage (crag-whitelist-automode.test.mjs covers the unit side).
+// Both presets collapse to the same thing -- 'replace' would have replaced the
+// kernel identity with that very same line -- so no prompt reaches CRAG here.
+function assertIdentityPlaceholderOmitted(envelope) {
+  assert.equal(Object.hasOwn(envelope.body, 'crag_prompt'), false)
+  assert.equal(Object.hasOwn(envelope.body, 'system'), false)
+  assert.equal(JSON.stringify(envelope.body).includes(CRS_OFFICIAL_CLI_SYSTEM), false)
+}
 
-async function protocolKernelFixture(t, { health, staleHealth, preset = 'official_full', interceptRules }) {
-  const kernel = await fakeKernel({ health })
+async function protocolKernelFixture(t, { health, staleHealth, preset = 'official_full', interceptRules, tool }) {
+  const kernel = await fakeKernel({ health, tool })
   const previous = process.env.KIN_KERNEL_BIN
   t.after(async () => {
     if (previous === undefined) delete process.env.KIN_KERNEL_BIN
     else process.env.KIN_KERNEL_BIN = previous
     await kernel.close()
   })
+  if (health.runtime_variant === 'crag-v2') {
+    seedEncryptedPackage(kernel.root)
+    activateFixture(kernel.root, kernel.selected.vm)
+    kernel.selected.exec.projectRoot = kernel.root
+  }
   process.env.KIN_KERNEL_BIN = path.join(kernel.root, 'kin-kernel')
   kernel.setReportFinalHeaders(false)
   kernel.selected.exec.workerStatus = structuredClone(staleHealth)
@@ -269,15 +383,28 @@ async function protocolKernelFixture(t, { health, staleHealth, preset = 'officia
   fs.writeFileSync(path.join(kernel.root, 'routing.json'), JSON.stringify(routing))
   const { handler, finished, preparedCandidates, request } = protocolHarness(kernel, routing, interceptRules)
   return {
-    async send(body, candidateHealth = staleHealth) {
+    async send(
+      body,
+      candidateHealth = staleHealth,
+      { protocol = 'anthropic.messages', headers = {}, status = 200, keyId = 'key-1' } = {},
+    ) {
       kernel.selected.exec.workerStatus = structuredClone(candidateHealth)
       const postedBefore = kernel.posted.length
       const finishedBefore = finished.length
       const requestsBefore = kernel.requests.length
       const response = fakeResponse()
-      await handler.handleProtocol(request(body), response, 'anthropic.messages', '/v1/messages')
+      const req = request(body)
+      req.apiKeyRecord.id = keyId
+      Object.assign(req.headers, headers)
+      if (protocol === 'openai.responses') req.url = '/v1/responses'
+      if (protocol === 'openai.chat') req.url = '/v1/chat/completions'
+      await handler.handleProtocol(req, response, protocol, req.url)
       response.finish()
-      assert.equal(response.statusCode, 200)
+      assert.equal(response.statusCode, status, response.writes.join(''))
+      if (status !== 200) {
+        assert.equal(kernel.posted.length, postedBefore)
+        return JSON.parse(response.writes.join(''))
+      }
       assert.deepEqual(preparedCandidates.at(-1), candidateHealth)
       assert.equal(kernel.posted.length, postedBefore + 1)
       assert.equal(finished.length, finishedBefore + 1)
@@ -293,15 +420,217 @@ async function protocolKernelFixture(t, { health, staleHealth, preset = 'officia
       const envelope = kernel.posted.at(-1)
       const extra = finished.at(-1)
       assert.deepEqual(JSON.parse(JSON.stringify(extra.outbound_body)), envelope.body)
-      assert.deepEqual(extra.worker_envelope_headers, envelope.headers)
+      assert.deepEqual(extra.worker_envelope_headers, envelope.headers ?? null)
       assert.equal(Object.hasOwn(envelope.body, 'caller_cwd'), false)
       assert.equal(Object.hasOwn(extra, 'caller_cwd'), false)
       assert.equal(Object.hasOwn(extra.outbound_body, 'caller_cwd'), false)
       assert.equal(JSON.stringify(envelope).includes(publicCwd), false)
       assert.equal(JSON.stringify(extra.outbound_body).includes(publicCwd), false)
-      return { envelope, extra }
+      return { envelope, extra, publicBody: response.writes.join('') }
     },
   }
+}
+
+unixTest('native CRAG receives caller tool names and structured system cache blocks', async (t) => {
+  const fixture = await protocolKernelFixture(t, {
+    health: {
+      ...printHealth,
+      capabilities: [...printCapabilities, 'generation_controls_v3', 'system_text_cache_v3', 'linux_tui_native_queue'],
+    },
+    staleHealth: ordinaryHealth,
+  })
+  const anchor = { type: 'ephemeral', ttl: '1h' }
+  const system = [
+    { type: 'text', text: 'Policy alpha', cache_control: anchor },
+    { type: 'text', text: 'Policy beta', cache_control: anchor },
+    { type: 'text', text: 'Supplementary policy' },
+  ]
+  const tools = ['lookup', 'mcp__lookup', 'mcp_legacy'].map((name) => ({
+    name,
+    input_schema: { type: 'object' },
+  }))
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: 'Look up the entry' }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_fixture', name: 'lookup', input: {} }] },
+    {
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'toolu_fixture', content: 'result' },
+        { type: 'text', text: 'Summarize it', cache_control: { type: 'ephemeral' } },
+      ],
+    },
+  ]
+  const { envelope, extra } = await fixture.send({
+    model: 'claude-sonnet-5-5',
+    max_tokens: 32000,
+    stream: true,
+    system,
+    tools,
+    messages,
+    tool_choice: { type: 'auto' },
+  })
+  assert.equal(Object.hasOwn(envelope, 'headers'), false)
+  assert.equal(extra.worker_envelope_headers, null)
+  // failover.eager_tool_streaming defaults on, so the gateway marks every custom
+  // tool before the hop and the CRAG whitelist passes the key through
+  // (CUSTOM_TOOL_KEYS). Caller tool names and schemas are otherwise untouched.
+  assert.deepEqual(
+    envelope.body.tools,
+    tools.map((tool) => ({ ...tool, eager_input_streaming: true })),
+  )
+  // The structured caller blocks keep their cache markers at the head of the first user turn.
+  // With system_text_cache_v3 the identity line would have ridden in `system` to be
+  // cached; #1731 omits it there too, so neither channel carries it.
+  assertIdentityPlaceholderOmitted(envelope)
+  // Omitted caller TTLs are filled from the request's resolved cache TTL (1h here,
+  // taken from the caller's own system anchors) before the hop renders; explicit
+  // caller values are kept as-is.
+  const fillTtl = (block) =>
+    block.cache_control && block.cache_control.ttl === undefined
+      ? { ...block, cache_control: { ...block.cache_control, ttl: '1h' } }
+      : block
+  assert.deepEqual(envelope.body.messages, [
+    { ...messages[0], content: [...system, ...messages[0].content].map(fillTtl) },
+    ...messages.slice(1).map((message) => ({ ...message, content: message.content.map(fillTtl) })),
+  ])
+  assert.deepEqual(envelope.body.tool_choice, { type: 'auto' })
+  assert.equal(envelope.body.max_tokens, 32000)
+})
+
+unixTest('zero CRAG sends mixed Responses tools and structured system to the capable worker', async (t) => {
+  const fixture = await protocolKernelFixture(t, {
+    health: {
+      ...printHealth,
+      capabilities: [
+        ...printCapabilities,
+        'generation_controls_v3',
+        'provider_managed_tools_v1',
+        'linux_tui_native_queue',
+      ],
+    },
+    staleHealth: ordinaryHealth,
+    preset: 'zero',
+  })
+  const search = { type: 'web_search_20260209', name: 'web_search', max_uses: 2, allowed_domains: ['example.org'] }
+  const { envelope } = await fixture.send(
+    {
+      model: 'claude-sonnet-5-5',
+      instructions: 'Caller policy',
+      input: 'Sample',
+      tools: [
+        ...Array.from({ length: 47 }, (_, index) => ({
+          type: 'function',
+          name: `client_${index}`,
+          parameters: { type: 'object' },
+        })),
+        search,
+      ],
+    },
+    ordinaryHealth,
+    { protocol: 'openai.responses' },
+  )
+  assert.equal(Object.hasOwn(envelope, 'headers'), false)
+  assert.equal(envelope.body.tools.length, 48)
+  assert.deepEqual(envelope.body.tools[47], search)
+  // Mode 3 (zero) preserves caller system verbatim in system[] without relocating to messages[0]
+  // or injecting an official identity placeholder.
+  assert.deepEqual(envelope.body.system, [{ type: 'text', text: 'Caller policy' }])
+  assert.deepEqual(envelope.body.messages[0].content[0], { type: 'text', text: 'Sample' })
+  assert.equal(envelope.body.crag_prompt, undefined)
+})
+
+for (const runtime of ['crag-v2', 'cli-node']) {
+  unixTest(`Three protocol entrances send structured tool continuation before ${runtime} dispatch`, async (t) => {
+    const health =
+      runtime === 'crag-v2'
+        ? { ...printHealth, capabilities: [...printCapabilities, 'generation_controls_v3', 'system_text_cache_v3'] }
+        : ordinaryHealth
+    const fixture = await protocolKernelFixture(t, { health, staleHealth: ordinaryHealth })
+    const { envelope } = await fixture.send(
+      {
+        model: 'claude-sonnet-5-5',
+        max_output_tokens: 32000,
+        instructions: 'Caller policy',
+        input: [
+          { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Find it' }] },
+          {
+            type: 'additional_tools',
+            role: 'developer',
+            tools: [{ type: 'function', name: 'fixture_lookup', parameters: { type: 'object' } }],
+          },
+          {
+            type: 'function_call',
+            id: 'fc_different',
+            call_id: 'call_existing',
+            name: 'fixture_lookup',
+            arguments: '{"file":"sample"}',
+          },
+          { type: 'function_call_output', call_id: 'call_existing', output: 'Here it is' },
+        ],
+      },
+      ordinaryHealth,
+      { protocol: 'openai.responses', headers: { 'user-agent': 'codex_cli_rs/0.0.0' } },
+    )
+    const expectedName = runtime === 'crag-v2' ? 'fixture_lookup' : 'mcp__fixture_lookup'
+    assert.equal(envelope.body.tools[0].name, expectedName)
+    assert.deepEqual(envelope.body.tools[0].input_schema, { type: 'object' })
+    assert.equal(envelope.body.max_tokens, 32000)
+    assert.equal(envelope.body.input, undefined)
+    const blocks = envelope.body.messages.flatMap((message) => message.content)
+    assert.deepEqual(
+      blocks.find((block) => block.type === 'tool_use'),
+      {
+        type: 'tool_use',
+        id: 'call_existing',
+        name: expectedName,
+        input: { file: 'sample' },
+      },
+    )
+    const result = blocks.find((block) => block.type === 'tool_result')
+    assert.equal(result.tool_use_id, 'call_existing')
+    assert.deepEqual(result.content, [{ type: 'text', text: 'Here it is' }])
+
+    const messages = [
+      { role: 'user', content: 'Find it' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            type: 'function',
+            id: 'call_existing',
+            function: { name: 'fixture_lookup', arguments: '{"file":"sample"}' },
+          },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'call_existing', content: 'Here it is' },
+    ]
+    const tools = [{ type: 'function', function: { name: 'fixture_lookup', parameters: { type: 'object' } } }]
+    for (const protocol of ['anthropic.messages', 'openai.chat']) {
+      const { envelope: converted } = await fixture.send(
+        { model: 'claude-sonnet-5-5', max_tokens: 32000, messages, tools },
+        ordinaryHealth,
+        { protocol },
+      )
+      const name = converted.body.tools[0].name
+      assert.match(name, /^(mcp__)?fixture_lookup$/)
+      assert.deepEqual(converted.body.tools[0].input_schema, { type: 'object' })
+      assert.ok(converted.body.messages.every((message) => message.role !== 'tool' && !message.tool_calls))
+      const history = converted.body.messages.flatMap((message) => message.content)
+      assert.deepEqual(
+        history.find((block) => block.type === 'tool_use'),
+        { ...blocks.find((block) => block.type === 'tool_use'), name },
+      )
+      assert.equal(history.find((block) => block.type === 'tool_result')?.tool_use_id, 'call_existing')
+    }
+    const invalid = await fixture.send(
+      { model: 'claude-sonnet-5-5', messages: messages.slice(0, 2), tools },
+      ordinaryHealth,
+      { status: 400 },
+    )
+    assert.equal(invalid.error.code, 'invalid_messages_conversion')
+    assert.equal(invalid.error.param, 'messages[1].tool_calls[0].id')
+  })
 }
 
 function cwdRequest(stream, fields = {}) {
@@ -330,13 +659,19 @@ for (const stream of [false, true]) {
           }),
         )
         assert.equal(envelope.caller_cwd, trustedCwd)
-        assert.deepEqual(envelope.body.crag_prompt, { mode, text: 'caller guidance' })
+        if (preset === 'zero') {
+          // Mode 3 (zero) never relocates caller system into messages[0]; legacy CRAG carries it via crag_prompt replace.
+          assert.deepEqual(envelope.body.crag_prompt, { mode: 'replace', text: 'caller guidance' })
+          assert.deepEqual(envelope.body.messages[0].content[0], { type: 'text', text: 'hi' })
+        } else {
+          assertIdentityPlaceholderOmitted(envelope)
+          assert.deepEqual(envelope.body.messages[0].content[0], { type: 'text', text: 'caller guidance' })
+        }
         assert.equal(envelope.body.crag_model.id, 'claude-haiku-4-5-20251001')
-        assert.equal(Object.hasOwn(envelope.body, 'system'), false)
         assert.equal(JSON.stringify(envelope.body).includes(trustedCwd), false)
         assert.equal(JSON.stringify(extra.outbound_body).includes(trustedCwd), false)
         assert.equal(extra.official_cc_inference, 'crag-print')
-        assert.equal(extra.crag_print.prompt_mode, mode)
+        assert.equal(extra.crag_print.prompt_mode, preset === 'zero' ? 'replace' : 'default')
       },
     )
 
@@ -355,10 +690,25 @@ for (const stream of [false, true]) {
           }),
         )
         assert.equal(envelope.caller_cwd, trustedCwd)
-        assert.equal(envelope.body.crag_prompt.mode, mode)
-        assert.ok(envelope.body.crag_prompt.text.includes(history))
-        assert.equal(envelope.body.crag_prompt.text.split(trustedCwd).length - 1, 1)
-        assert.ok(extra.outbound_body.crag_prompt.text.includes(history))
+        if (preset === 'zero') {
+          // Mode 3 (zero) never relocates caller system (including lifted role=system history) into messages[0];
+          // legacy CRAG receives the caller system verbatim via crag_prompt replace, keeping history's <cwd> intact.
+          assert.deepEqual(envelope.body.crag_prompt, { mode: 'replace', text: `caller guidance\n\n${history}` })
+          assert.deepEqual(
+            envelope.body.messages[0].content.slice(0, 1).map((block) => block.text),
+            ['hi'],
+          )
+          assert.deepEqual(extra.outbound_body.crag_prompt.text, `caller guidance\n\n${history}`)
+        } else {
+          assertIdentityPlaceholderOmitted(envelope)
+          // The declaration leaves with caller_cwd; the lifted history keeps its own copy.
+          assert.deepEqual(
+            envelope.body.messages[0].content.slice(0, 2).map((block) => block.text),
+            ['caller guidance', history],
+          )
+          assert.deepEqual(extra.outbound_body.messages[0].content[1].text, history)
+        }
+        assert.equal(JSON.stringify(envelope.body).split(trustedCwd).length - 1, 1)
         assert.equal(Object.hasOwn(envelope.body, 'system'), false)
         assert.equal(
           envelope.body.messages.some((message) => message.role === 'system'),
@@ -410,8 +760,9 @@ for (const stream of [false, true]) {
         assert.equal(Object.hasOwn(envelope.body, 'crag_model'), false)
         assert.equal(extra.official_cc_inference, 'cli-hop')
         assert.equal(Object.hasOwn(extra, 'crag_print'), false)
-        assert.ok(JSON.stringify(envelope.body.system).includes(trustedCwd))
-        assert.ok(JSON.stringify(envelope.body.system).includes('caller guidance'))
+        // cli-node Mode 3 (zero) preserves caller system verbatim in system[] (never relocated into messages[0]).
+        assert.equal(envelope.body.system[1].text, `${cwdTag(trustedCwd)}\ncaller guidance`)
+        assert.equal(envelope.body.messages[0].content[0].text, 'hi')
       }
       const stableSystem = ({ envelope }) => {
         const [billing, ...system] = envelope.body.system
@@ -461,11 +812,10 @@ for (const stream of [false, true]) {
         const { envelope, extra } = await fixture.send(cwdRequest(stream, fields))
         assert.equal(extra.official_cc_inference, 'crag-print')
         assert.equal(Object.hasOwn(envelope, 'caller_cwd'), false)
+        assertIdentityPlaceholderOmitted(envelope)
+        // A preserved declaration stays as text in the relocated history either way.
         if (preserved) {
-          assert.equal(envelope.body.crag_prompt.mode, 'append')
-          assert.ok(envelope.body.crag_prompt.text.includes(preserved))
-        } else {
-          assert.equal(Object.hasOwn(envelope.body, 'crag_prompt'), false)
+          assert.ok(envelope.body.messages[0].content.some((block) => block.text?.includes(preserved)))
         }
       },
     )
@@ -488,7 +838,125 @@ for (const phase of ['before_convert', 'before_upstream']) {
     ]) {
       const { envelope } = await fixture.send(body)
       assert.equal(envelope.caller_cwd, expectedCwd)
-      assert.deepEqual(envelope.body.crag_prompt, { mode: 'append', text: replacementText })
+      assertIdentityPlaceholderOmitted(envelope)
+      assert.equal(envelope.body.messages[0].content[0].text, replacementText)
     }
   })
 }
+
+for (const stream of [false, true]) {
+  unixTest(
+    `CRAG print replays public ${stream ? 'SSE' : 'JSON'} tool history after client normalization`,
+    async (t) => {
+      const tool = {
+        type: 'tool_use',
+        id: 'call-issued',
+        name: 'lookup',
+        input: { term: 'item' },
+        caller: { type: 'direct' },
+        extension: { trace: 'one' },
+      }
+      const fixture = await protocolKernelFixture(t, {
+        health: {
+          ...printHealth,
+          capabilities: [...printCapabilities, 'generation_controls_v3', 'system_text_cache_v3'],
+        },
+        staleHealth: ordinaryHealth,
+        tool: stream ? tool : { ...tool, extension: { trace: 'upstream-only' } },
+        interceptRules: stream
+          ? []
+          : [
+              {
+                phase: 'before_client',
+                action: {
+                  replace_body_json: { type: 'message', role: 'assistant', content: [tool], stop_reason: 'tool_use' },
+                },
+              },
+            ],
+      })
+      const session = '22222222-2222-4222-8222-222222222222'
+      const base = {
+        model: 'claude-sonnet-5-5',
+        max_tokens: 128,
+        metadata: { user_id: JSON.stringify({ device_id: 'a'.repeat(64), session_id: session }) },
+        tools: [{ name: 'lookup', input_schema: { type: 'object' } }],
+      }
+      const prefix = [{ role: 'user', content: 'look up an item' }]
+      const first = await fixture.send({ ...base, stream, messages: prefix })
+      assert.match(first.publicBody, /call-issued/)
+      assert.match(first.publicBody, /"caller":\{"type":"direct"\}/)
+      assert.equal(first.extra.official_cc_inference, 'crag-print')
+      // metadata is in CRAG_SILENT_STRIP_TOP_KEYS since #1731, so the caller's
+      // session_id cannot reach CRAG at all -- stricter than the rewrite this
+      // used to assert. Checking the whole body keeps the leak covered.
+      assert.equal(Object.hasOwn(first.envelope.body, 'metadata'), false)
+      assert.equal(JSON.stringify(first.envelope.body).includes(session), false)
+      const echo = stream
+        ? { type: 'tool_use', id: 'client-id', name: 'lookup', input: { term: 'item' } }
+        : { type: 'tool_use', id: tool.id, name: 'changed', input: { term: 'wrong' } }
+      const result = { type: 'tool_result', tool_use_id: echo.id, content: 'no item', is_error: true }
+      const continuation = {
+        ...base,
+        stream: false,
+        messages: [...prefix, { role: 'assistant', content: [echo] }, { role: 'user', content: [result] }],
+      }
+      const { envelope } = await fixture.send(continuation)
+      const history = envelope.body.messages.flatMap((m) => m.content)
+      assert.deepEqual(
+        history.find((b) => b.type === 'tool_use'),
+        tool,
+      )
+      assert.deepEqual(
+        history.find((b) => b.type === 'tool_result'),
+        { ...result, tool_use_id: tool.id },
+      )
+      const other = await fixture.send(continuation, ordinaryHealth, { keyId: 'key-2' })
+      assert.deepEqual(
+        other.envelope.body.messages.flatMap((m) => m.content).find((b) => b.type === 'tool_use'),
+        echo,
+      )
+    },
+  )
+}
+
+unixTest('CRAG forwards the same Bash history in a parent continuation and a fresh fork', async (t) => {
+  const tool = { type: 'tool_use', id: 'tool-cwd', name: 'Bash', input: { command: 'cd /example && pwd' } }
+  const fixture = await protocolKernelFixture(t, {
+    health: { ...printHealth, capabilities: [...printCapabilities, 'generation_controls_v3', 'system_text_cache_v3'] },
+    staleHealth: ordinaryHealth,
+    tool,
+  })
+  const base = {
+    model: 'claude-sonnet-5-5',
+    max_tokens: 128,
+    stream: true,
+    metadata: { user_id: JSON.stringify({ session_id: '22222222-2222-4222-8222-222222222222' }) },
+    tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+  }
+  const prefix = [{ role: 'user', content: 'Show the current directory.' }]
+  const first = await fixture.send({ ...base, messages: prefix })
+  assert.equal(first.extra.official_cc_inference, 'crag-print')
+
+  const echo = { ...tool, input: { command: 'pwd' } }
+  const result = { type: 'tool_result', tool_use_id: tool.id, content: '/example' }
+  const messages = [...prefix, { role: 'assistant', content: [echo] }, { role: 'user', content: [result] }]
+  const parent = await fixture.send({ ...base, messages })
+  const fork = await fixture.send(
+    {
+      ...base,
+      messages: [
+        ...messages,
+        { role: 'assistant', content: 'The directory check is complete.' },
+        { role: 'user', content: 'Continue in the fork.' },
+      ],
+    },
+    ordinaryHealth,
+    { headers: { 'x-claude-code-agent-id': 'fork-test' } },
+  )
+  const parentHistory = parent.envelope.body.messages
+  assert.deepEqual(fork.envelope.body.messages.slice(0, parentHistory.length), parentHistory)
+  assert.deepEqual(
+    parentHistory.flatMap((m) => m.content).find((b) => b.type === 'tool_use'),
+    echo,
+  )
+})

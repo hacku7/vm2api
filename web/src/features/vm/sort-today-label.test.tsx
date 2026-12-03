@@ -1,0 +1,105 @@
+import { type ReactNode } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import { VmDetailPage } from './detail-page'
+import { VmListPage } from './list-page'
+import { officialCcBootstrapQueryOptions } from './queries'
+
+vi.mock('@/lib/api', () => ({ api: vi.fn(), isApiError: () => false }))
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
+  useNavigate: () => vi.fn(),
+  useParams: () => ({ id: 'vm-01' }),
+}))
+vi.mock('@/features/vm/create-vm-dialog', () => ({
+  CreateVmDialog: () => null,
+}))
+vi.mock('@/features/vm/use-pool-seat-stream', () => ({
+  usePoolSeatStream: () => undefined,
+}))
+vi.mock('@/features/vm/use-vm-test-chat', () => ({
+  useVmTestChat: () => ({}),
+}))
+vi.mock('@/components/ui/select', () => ({
+  Select: ({ children }: { children?: ReactNode }) => <>{children}</>,
+  SelectTrigger: ({ children }: { children?: ReactNode }) => (
+    <button type='button'>{children}</button>
+  ),
+  SelectValue: () => null,
+  SelectContent: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  SelectItem: ({ children }: { children?: ReactNode }) => (
+    <div role='option'>{children}</div>
+  ),
+}))
+
+describe('VM today sort wording and query convergence', () => {
+  it('names the Shanghai-calendar sort as Beijing time and does not poll /usage for admin', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'vms'], {
+      items: [
+        {
+          id: 'vm-01',
+          today_tokens: 1500,
+          today_input_tokens: 100,
+          today_cache_read_tokens: 900,
+          today_cache_creation_tokens: 200,
+        },
+      ],
+    })
+
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmListPage />
+      </QueryClientProvider>
+    )
+
+    expect(html).toContain('今日花费 · 北京时间')
+    expect(html).not.toContain('>今日花费<')
+    expect(html).toContain('7 天窗口费用')
+    expect(html).not.toContain('7D 费用')
+    expect(client.getQueryCache().find({ queryKey: ['panel', 'usage'] })).toBe(
+      undefined
+    )
+  })
+
+  it('uses non-polling vms list instead of dashboard polling on VmDetailPage for admin', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'vms'], {
+      items: [{ id: 'vm-01', name: 'slot-01' }],
+    })
+    client.setQueryData(['panel', 'vm', 'vm-01'], {
+      vm: { id: 'vm-01', name: 'slot-01' },
+    })
+
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmDetailPage />
+      </QueryClientProvider>
+    )
+
+    expect(
+      client.getQueryCache().find({ queryKey: ['panel', 'dashboard'] })
+    ).toBe(undefined)
+    const vmsQuery = client.getQueryCache().find({ queryKey: ['panel', 'vms'] })
+    expect(vmsQuery).toBeDefined()
+    expect(vmsQuery?.observers[0]?.options.refetchInterval).toBeUndefined()
+  })
+
+  it('unifies official-cc-bootstrap queryKey under panel/vm/:id/official-cc', () => {
+    expect(officialCcBootstrapQueryOptions('vm-01').queryKey).toEqual([
+      'panel',
+      'vm',
+      'vm-01',
+      'official-cc',
+    ])
+  })
+})
